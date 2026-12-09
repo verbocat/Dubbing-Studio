@@ -15,9 +15,25 @@ import numpy as np
 
 from app.audio import ff
 from app.connectors.base import (
-    BackTranslation, CueIn, Delivery, LLMConnector, PermanentError, SeparationConnector, SepResult,
-    SpeakerProfile, TranscriptionConnector, TranscriptResult, TransientError, TranslationConnector, TTSConnector,
-    TTSRequest, TTSResult, VoiceCaps, VoiceInfo, VoiceProvider, Word,
+    BackTranslation,
+    CueIn,
+    Delivery,
+    LLMConnector,
+    PermanentError,
+    SeparationConnector,
+    SepResult,
+    SpeakerProfile,
+    TranscriptionConnector,
+    TranscriptResult,
+    TransientError,
+    TranslationConnector,
+    TTSConnector,
+    TTSRequest,
+    TTSResult,
+    VoiceCaps,
+    VoiceInfo,
+    VoiceProvider,
+    Word,
 )
 from app.core.text import strip_tags
 from app.core.timebase import SR
@@ -211,7 +227,7 @@ class FakeTTS(_Fake, TTSConnector):
         cps = float(self.cfg.get("cps", 14.0))
         dur_s = max(0.3, len(plain) / cps) / max(0.5, req.rate)
         if self._mode() == "wrong_length":
-            dur_s *= 2.5
+            dur_s *= float(self.cfg.get("stretch", 2.5))
         if self._mode() == "garbage":
             plain_said = "zzz qqq"
         else:

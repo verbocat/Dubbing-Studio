@@ -108,10 +108,13 @@ def run_voice(db: Session, c: Ctx, draft: bool = False) -> dict:
     return {"generated": generated, "failed": failed}
 
 
-def _next_gap(segs: list[Segment], k: int) -> int:
+def _next_gap(segs: list[Segment], k: int, duration_ms: int = 0) -> int:
+    """Silence available after line k before the next line of the same speaker (or the end of the video)."""
     s = segs[k]
     nxt = [x for x in segs[k + 1:] if x.speaker_id == s.speaker_id and x.kind in AUDIO_KINDS]
-    return max(0, (nxt[0].start_ms - s.end_ms - 10) if nxt else 10_000)
+    if nxt:
+        return max(0, nxt[0].start_ms - s.end_ms - 10)
+    return max(0, (duration_ms - s.end_ms) if duration_ms else 10_000)
 
 
 def h_fit_audio(db, c: Ctx) -> str:
@@ -134,48 +137,55 @@ def run_fit_audio(db: Session, c: Ctx, draft: bool = False) -> dict:
         v = tsvc.voice_for(db, s, spks.get(s.speaker_id))
         caps = registry.get("tts").voice_caps(v.provider_voice_id, (p.settings or {}).get("tts_model", "")) if v else None
         fit = dict(s.fit or {})
-        shortens, rate_done = int(fit.get("shortens", 0)), False
-        for _ in range(6):
+        shortens, rate_done, tempo_done = int(fit.get("shortens", 0)), False, False
+        if fit.get("fitted_audio") == s.active_audio_id:
+            continue  # already fitted: never compound tempo or rate on a re-run
+        fit["tempo"], fit["rate"] = 1.0, 1.0
+        fit.pop("extend_ms", None)
+        for _ in range(8):
             a = db.get(SegmentAudio, s.active_audio_id)
             measured = a.duration_ms
-            gap = _next_gap(segs, k)
+            gap = _next_gap(segs, k, p.duration_ms)
             dec = timing.decide(measured, s.dur_ms, gap, supports_rate=bool(caps and caps.supports_rate) and a.source == "tts",
-                                rate_done=rate_done, allow_borrow=True, shortens_left=(3 - shortens) if a.source == "tts" else 0)
+                                rate_done=rate_done, tempo_done=tempo_done, allow_borrow=True,
+                                shortens_left=(3 - shortens) if a.source == "tts" else 0)
             fit.update({"measured_ms": measured, "final_ms": measured, "overrun_ms": max(0, measured - s.dur_ms)})
             if dec.action == "ok":
                 stats["ok"] += 1
                 break
-            if dec.action == "rate" and v:
-                res = tsvc.synth(p, s.translation, v, tsvc.delivery_for(s), dec.rate, job_id=c.job_id)
-                na = tsvc.store_clip(db, p, s, res, v, text=s.translation, provider=registry.get("tts").name, label="rate fit")
-                s.active_audio_id = na.id
-                fit["rate"] = res.applied_rate
+            if dec.action == "rate":
                 rate_done = True
-                stats["rate"] += 1
+                if v:
+                    res = tsvc.synth(p, s.translation, v, tsvc.delivery_for(s), dec.rate, job_id=c.job_id)
+                    na = tsvc.store_clip(db, p, s, res, v, text=s.translation, provider=registry.get("tts").name, label="rate fit")
+                    s.active_audio_id = na.id
+                    fit["rate"] = res.applied_rate
+                    stats["rate"] += 1
                 continue
-            if dec.action == "tempo" and v:
-                x = ff.read_wav(st.path(a.storage_key))
-                from app.models import Take
-                import uuid
+            if dec.action == "tempo":
+                tempo_done = True
+                if v and dec.tempo > 1.001:
+                    x = ff.read_wav(st.path(a.storage_key))
+                    import uuid
 
-                y = ff.fade_edges(ff.tempo(x, dec.tempo), 8)
-                aid = uuid.uuid4().hex[:16]
-                key = pkey(p.id, "seg", s.id, f"{aid}.wav")
-                path = st.ensure_parent(key)
-                ff.write_wav(path, y)
-                side = Path(str(st.path(a.storage_key)) + ".txt")
-                if side.exists():
-                    Path(str(path) + ".txt").write_text(side.read_text(encoding="utf-8"), encoding="utf-8")
-                na = SegmentAudio(id=aid, segment_id=s.id, storage_key=key, source=a.source, duration_ms=int(len(y) * 1000 / 48000),
-                                  text_hash=a.text_hash, voice_id=a.voice_id, provider=a.provider, meta={**a.meta, "tempo": dec.tempo})
-                db.add(na)
-                db.add(Take(segment_id=s.id, audio_id=aid, label="tempo fit"))
-                s.active_audio_id = na.id
-                fit["tempo"] = dec.tempo
-                stats["tempo"] += 1
-                measured = na.duration_ms
-                fit.update({"measured_ms": measured, "final_ms": measured, "overrun_ms": max(0, measured - s.dur_ms)})
-                break
+                    from app.models import Take
+
+                    y = ff.fade_edges(ff.tempo(x, dec.tempo), 8)
+                    aid = uuid.uuid4().hex[:16]
+                    key = pkey(p.id, "seg", s.id, f"{aid}.wav")
+                    path = st.ensure_parent(key)
+                    ff.write_wav(path, y)
+                    side = Path(str(st.path(a.storage_key)) + ".txt")
+                    if side.exists():
+                        Path(str(path) + ".txt").write_text(side.read_text(encoding="utf-8"), encoding="utf-8")
+                    na = SegmentAudio(id=aid, segment_id=s.id, storage_key=key, source=a.source, duration_ms=int(len(y) * 1000 / 48000),
+                                      text_hash=a.text_hash, voice_id=a.voice_id, provider=a.provider, meta={**a.meta, "tempo": dec.tempo})
+                    db.add(na)
+                    db.add(Take(segment_id=s.id, audio_id=aid, label="tempo fit"))
+                    s.active_audio_id = na.id
+                    fit["tempo"] = round(fit.get("tempo", 1.0) * dec.tempo, 3)
+                    stats["tempo"] += 1
+                continue
             if dec.action == "borrow":
                 fit["extend_ms"] = dec.borrow_ms
                 stats["borrow"] += 1
@@ -193,16 +203,20 @@ def run_fit_audio(db: Session, c: Ctx, draft: bool = False) -> dict:
                     res = tsvc.synth(p, s.translation, v, tsvc.delivery_for(s), 1.0, job_id=c.job_id)
                     na = tsvc.store_clip(db, p, s, res, v, text=s.translation, provider=registry.get("tts").name, label="shortened")
                     s.active_audio_id = na.id
-                    rate_done = False
+                    rate_done = tempo_done = False
+                    fit["tempo"], fit["rate"] = 1.0, 1.0
                     stats["shorten"] += 1
                     continue
                 shortens = 3
                 continue
-            # review
             s.status, s.status_reason = "needs_review", f"voice is {max(0, measured - s.dur_ms)} ms too long for its slot"
             fit["overrun_ms"] = max(0, measured - s.dur_ms)
             stats["review"] += 1
             break
+        else:
+            s.status, s.status_reason = "needs_review", "could not fit the line into its slot"
+            stats["review"] += 1
+        fit["fitted_audio"] = s.active_audio_id
         s.fit = fit
     # premix QC (dialogue only): local checks every time
     qc_bridge.run_stage(db, p, "premix", None, {})

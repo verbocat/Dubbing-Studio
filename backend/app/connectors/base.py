@@ -32,6 +32,10 @@ class TransientError(Exception):
     """Retry-able (timeouts, 429, 5xx)."""
 
 
+class CircuitOpen(TransientError):
+    """The connector's circuit breaker is open: the job is retried later rather than failed outright."""
+
+
 class PermanentError(Exception):
     """Do not retry (bad request, auth, invalid media)."""
 
@@ -254,7 +258,7 @@ class CircuitBreaker:
         with self.lock:
             if self.failures >= self.threshold:
                 if time.time() - self.opened_at < self.cooldown:
-                    raise PermanentError(f"{name} is temporarily unavailable after repeated errors. Try again shortly.")
+                    raise CircuitOpen(f"{name} is temporarily unavailable after repeated errors. Try again shortly.")
                 self.failures = self.threshold - 1  # half-open
 
     def ok(self) -> None:
@@ -355,7 +359,8 @@ def run_connector(
     cost = est_cost if est_cost is not None else units * c.cost_per_unit_usd
     path = None
     if cache_key and encode and decode:
-        path = cache_dir() / f"{name.replace(':', '_')}_{op}_{cache_key[:40]}"
+        cfg_hash = content_hash({k: v for k, v in c.cfg.items() if k != "token"})[:8]  # fault-injection modes must not share cache entries
+        path = cache_dir() / f"{name.replace(':', '_')}_{op}_{cache_key[:40]}_{cfg_hash}"
         if path.exists():
             log_call(name, op, "cache_hit", project_id=project_id, job_id=job_id)
             return decode(path.read_bytes())

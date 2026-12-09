@@ -1,16 +1,16 @@
 import numpy as np
+import pytest
 import soundfile as sf
 
 from app.audio import mixer
 from app.audio.mixer import ClipSpec, MixOptions, TrackSpec
 from app.connectors.base import Word
+from app.core.errors import ApiError
 from app.core.text import strip_tags, word_diff
 from app.core.timebase import SR
 from app.exports import subtitles
 from app.pipeline import segmenter, timing
 from app.services import status
-from app.core.errors import ApiError
-import pytest
 
 
 def W(t, s, e, spk="a"):
@@ -41,9 +41,11 @@ def test_timing_ladder():
     assert timing.decide(1000, 1000, 0, supports_rate=True).action == "ok"
     assert timing.decide(1200, 1000, 0, supports_rate=True).action == "rate"
     assert timing.decide(1100, 1000, 0, supports_rate=False).action == "tempo"
-    assert timing.decide(1600, 1000, 800, supports_rate=False).action == "borrow"
-    assert timing.decide(3000, 1000, 0, supports_rate=True).action == "shorten"
-    assert timing.decide(3000, 1000, 0, supports_rate=True, shortens_left=0).action == "review"
+    assert timing.decide(1600, 1000, 800, supports_rate=False).action == "tempo"
+    assert timing.decide(1600, 1000, 800, supports_rate=False, tempo_done=True).action == "borrow"
+    done = dict(supports_rate=True, rate_done=True, tempo_done=True)
+    assert timing.decide(3000, 1000, 0, **done).action == "shorten"
+    assert timing.decide(3000, 1000, 0, shortens_left=0, **done).action == "review"
 
 
 def test_tags_stripped():

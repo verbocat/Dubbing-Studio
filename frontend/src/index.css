@@ -1,0 +1,277 @@
+@import 'tailwindcss';
+@import './theme.css';
+
+@theme inline {
+  --color-s0: var(--kt-s0);
+  --color-s1: var(--kt-s1);
+  --color-s2: var(--kt-s2);
+  --color-s3: var(--kt-s3);
+  --color-s4: var(--kt-s4);
+  --color-s5: var(--kt-s5);
+  --color-text: var(--kt-text);
+  --color-muted: var(--kt-muted);
+  --color-faint: var(--kt-faint);
+  --color-accent: var(--kt-accent);
+  --color-accent-strong: var(--kt-accent-strong);
+  --color-accent-soft: var(--kt-accent-soft);
+  --color-accent-2: var(--kt-accent-2);
+  --color-success: var(--kt-success);
+  --color-warn: var(--kt-warn);
+  --color-danger: var(--kt-danger);
+  --radius-r1: var(--kt-r1);
+  --radius-r2: var(--kt-r2);
+  --radius-r3: var(--kt-r3);
+  --radius-r4: var(--kt-r4);
+  --font-sans: var(--font-ui);
+  --font-mono: var(--font-mono-kt);
+  --font-display: var(--font-display-kt);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+body {
+  margin: 0;
+  background: var(--kt-s0);
+  color: var(--kt-text);
+  font-family: var(--font-ui);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+.deva,
+[lang='hi'] {
+  font-family: 'Noto Sans Devanagari', 'IBM Plex Sans', system-ui, sans-serif;
+  line-height: 1.6;
+}
+.mono {
+  font-family: var(--font-mono-kt);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Focus states: always visible for keyboard users */
+:focus-visible {
+  outline: 2px solid var(--kt-accent-soft);
+  outline-offset: 2px;
+  border-radius: var(--kt-r1);
+}
+
+/* Buttons (Noun .kt-btn pattern) */
+.kt-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: var(--kt-r2);
+  border: 1px solid var(--kt-s5);
+  background: var(--kt-s3);
+  color: var(--kt-text);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, opacity 0.12s;
+}
+.kt-btn:hover:not(:disabled) {
+  background: var(--kt-s4);
+  border-color: var(--kt-accent-soft);
+}
+.kt-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.kt-btn.primary {
+  background: var(--kt-accent);
+  border-color: var(--kt-accent);
+  color: var(--kt-on-accent);
+}
+.kt-btn.primary:hover:not(:disabled) {
+  background: var(--kt-accent-strong);
+}
+.kt-btn.danger {
+  background: transparent;
+  border-color: var(--kt-danger);
+  color: var(--kt-danger);
+}
+.kt-btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--kt-muted);
+}
+.kt-btn.ghost:hover:not(:disabled) {
+  background: var(--kt-s3);
+  color: var(--kt-text);
+}
+.kt-btn.sm {
+  min-height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.kt-btn.icon {
+  padding: 0;
+  width: 32px;
+}
+.kt-btn.icon.sm {
+  width: 26px;
+}
+.kt-btn[aria-pressed='true'] {
+  background: var(--kt-accent);
+  border-color: var(--kt-accent);
+  color: var(--kt-on-accent);
+}
+
+.kt-input,
+.kt-select,
+.kt-textarea {
+  width: 100%;
+  background: var(--kt-s1);
+  color: var(--kt-text);
+  border: 1px solid var(--kt-s5);
+  border-radius: var(--kt-r2);
+  padding: 6px 10px;
+  font: inherit;
+  min-height: 32px;
+}
+.kt-textarea {
+  resize: vertical;
+  min-height: 70px;
+}
+.kt-input:focus,
+.kt-select:focus,
+.kt-textarea:focus {
+  outline: 2px solid var(--kt-accent-soft);
+  outline-offset: 0;
+  border-color: var(--kt-accent-soft);
+}
+.kt-label {
+  display: block;
+  font-size: 12px;
+  color: var(--kt-muted);
+  margin-bottom: 4px;
+  font-weight: 500;
+}
+
+.kt-card {
+  background: var(--kt-s2);
+  border: 1px solid var(--kt-s4);
+  border-radius: var(--kt-r3);
+}
+
+/* Underline tabs in the accent colour */
+.kt-tabs {
+  display: flex;
+  gap: 2px;
+  border-bottom: 1px solid var(--kt-s4);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.kt-tab {
+  background: none;
+  border: none;
+  color: var(--kt-muted);
+  font: inherit;
+  font-weight: 500;
+  padding: 8px 10px;
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+  white-space: nowrap;
+}
+.kt-tab:hover {
+  color: var(--kt-text);
+}
+.kt-tab[aria-selected='true'] {
+  color: var(--kt-accent-soft);
+  border-bottom-color: var(--kt-accent);
+}
+
+.kt-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--kt-s5);
+  background: var(--kt-s3);
+  color: var(--kt-muted);
+  white-space: nowrap;
+}
+.kt-badge.ok {
+  color: var(--kt-success);
+  border-color: color-mix(in srgb, var(--kt-success) 45%, transparent);
+  background: color-mix(in srgb, var(--kt-success) 12%, transparent);
+}
+.kt-badge.warn {
+  color: var(--kt-warn);
+  border-color: color-mix(in srgb, var(--kt-warn) 45%, transparent);
+  background: color-mix(in srgb, var(--kt-warn) 12%, transparent);
+}
+.kt-badge.bad {
+  color: var(--kt-danger);
+  border-color: color-mix(in srgb, var(--kt-danger) 45%, transparent);
+  background: color-mix(in srgb, var(--kt-danger) 12%, transparent);
+}
+.kt-badge.info {
+  color: var(--kt-accent-soft);
+  border-color: color-mix(in srgb, var(--kt-accent) 45%, transparent);
+  background: color-mix(in srgb, var(--kt-accent) 12%, transparent);
+}
+
+kbd.kt-kbd {
+  font-family: var(--font-mono-kt);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--kt-s3);
+  border: 1px solid var(--kt-s5);
+  border-bottom-width: 2px;
+  color: var(--kt-text);
+}
+
+.kt-skeleton {
+  background: linear-gradient(90deg, var(--kt-s3) 25%, var(--kt-s4) 37%, var(--kt-s3) 63%);
+  background-size: 400% 100%;
+  animation: kt-shimmer 1.4s ease infinite;
+  border-radius: var(--kt-r2);
+}
+@keyframes kt-shimmer {
+  0% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0 50%;
+  }
+}
+
+.hatched {
+  background-image: repeating-linear-gradient(45deg, transparent 0 4px, rgba(255, 255, 255, 0.2) 4px 6px);
+}
+
+.skip-link:not(:focus) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--kt-s5) transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

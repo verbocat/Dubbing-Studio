@@ -1,0 +1,57 @@
+/* Noun design tokens. Dark is the default; light is applied with data-theme="light". */
+:root,
+[data-theme='dark'] {
+  --kt-s0: #060919;
+  --kt-s1: #0a0e24;
+  --kt-s2: #10162f;
+  --kt-s3: #171e3d;
+  --kt-s4: #1d2547;
+  --kt-s5: #2b3563;
+  --kt-text: #eceffb;
+  --kt-muted: #a5adc9;
+  --kt-faint: #7a84a6;
+  --kt-accent: #5b6cff;
+  --kt-accent-strong: #4a5bf0;
+  --kt-accent-soft: #8793ff;
+  --kt-accent-2: #8a3ffc;
+  --kt-success: #10b981;
+  --kt-warn: #f5b84a;
+  --kt-danger: #ff6b81;
+  --kt-r1: 6px;
+  --kt-r2: 8px;
+  --kt-r3: 12px;
+  --kt-r4: 16px;
+  --kt-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  --kt-wave: #8793ff;
+  --kt-on-accent: #ffffff;
+  color-scheme: dark;
+}
+
+[data-theme='light'] {
+  --kt-s0: #f4f6fd;
+  --kt-s1: #ffffff;
+  --kt-s2: #f0f2fb;
+  --kt-s3: #e6e9f7;
+  --kt-s4: #d9ddf2;
+  --kt-s5: #b9bfe0;
+  --kt-text: #121735;
+  --kt-muted: #444c6e;
+  --kt-faint: #5d6687;
+  --kt-accent: #4a5bf0;
+  --kt-accent-strong: #3b4bd8;
+  --kt-accent-soft: #3b4bd8;
+  --kt-accent-2: #7a2fe6;
+  --kt-success: #067a57;
+  --kt-warn: #8a5a00;
+  --kt-danger: #c0213a;
+  --kt-shadow: 0 8px 28px rgba(18, 23, 53, 0.16);
+  --kt-wave: #4a5bf0;
+  --kt-on-accent: #ffffff;
+  color-scheme: light;
+}
+
+:root {
+  --font-ui: 'IBM Plex Sans', 'Noto Sans Devanagari', system-ui, sans-serif;
+  --font-mono-kt: 'IBM Plex Mono', ui-monospace, monospace;
+  --font-display-kt: 'Bricolage Grotesque', 'IBM Plex Sans', 'Noto Sans Devanagari', system-ui, sans-serif;
+}

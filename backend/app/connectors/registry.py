@@ -19,6 +19,13 @@ _CLASSES = {
 }
 _cache: dict[tuple[str, str], Connector] = {}
 _override: dict[str, str] = {}
+_extra: dict[str, dict] = {}
+
+
+def set_extra(kind: str, **cfg) -> None:
+    """Tests / fault injection: merge options (e.g. mode='slow') into the configured connector."""
+    _extra[kind] = cfg
+    _cache.clear()
 
 
 def set_override(kind: str, name: str | None) -> None:
@@ -32,7 +39,11 @@ def set_override(kind: str, name: str | None) -> None:
 
 def reset() -> None:
     _override.clear()
+    _extra.clear()
     _cache.clear()
+    from app.connectors import base
+
+    base._breakers.clear()
 
 
 def configured_name(kind: str) -> str:
@@ -51,6 +62,7 @@ def get(kind: str, name: str | None = None, **extra) -> Connector:
         import importlib
 
         conf = dict(((load_connector_config().get(kind) or {}).get("options") or {}).get(name) or {})
+        conf.update(_extra.get(kind, {}))
         conf.update(extra)
         _cache[key] = getattr(importlib.import_module(mod), cls)(**conf)
     return _cache[key]

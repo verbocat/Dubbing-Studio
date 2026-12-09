@@ -18,7 +18,18 @@ from app.core.errors import ApiError, forbidden
 from app.core.ids import random_name
 from app.db.base import SessionLocal, get_db
 from app.jobs.queue import get_queue
-from app.models import Job, JobEvent, JobStep, MediaAsset, Project, ProjectMember, Segment, Speaker, User, Voice
+from app.models import (
+    Job,
+    JobEvent,
+    JobStep,
+    MediaAsset,
+    Project,
+    ProjectMember,
+    Segment,
+    Speaker,
+    User,
+    Voice,
+)
 from app.pipeline.runner import LABELS, ORDER
 from app.services import voices as vsvc
 from app.services.common import audit, notify

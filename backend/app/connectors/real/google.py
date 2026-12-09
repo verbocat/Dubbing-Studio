@@ -19,9 +19,23 @@ import soxr
 
 from app.audio import ff
 from app.connectors.base import (
-    BackTranslation, CueIn, Delivery, LLMConnector, PermanentError, SpeakerProfile, TranscriptionConnector,
-    TranscriptResult, TransientError, TranslationConnector, TTSConnector, TTSRequest, TTSResult, VoiceCaps,
-    VoiceInfo, VoiceProvider, Word,
+    BackTranslation,
+    CueIn,
+    Delivery,
+    LLMConnector,
+    PermanentError,
+    SpeakerProfile,
+    TranscriptionConnector,
+    TranscriptResult,
+    TransientError,
+    TranslationConnector,
+    TTSConnector,
+    TTSRequest,
+    TTSResult,
+    VoiceCaps,
+    VoiceInfo,
+    VoiceProvider,
+    Word,
 )
 from app.core.text import strip_tags
 from app.core.timebase import SR

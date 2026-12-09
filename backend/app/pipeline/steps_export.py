@@ -12,7 +12,6 @@ from app.models import Artifact, Project, QcIssue, Segment, Speaker, Track
 from app.pipeline.context import Ctx, Pause, get_artifact, put_artifact
 from app.qc import engine
 from app.services.common import pkey
-from app.services.languages import get_language
 from app.storage.local import get_storage
 
 

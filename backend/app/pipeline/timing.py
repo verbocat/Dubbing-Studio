@@ -38,25 +38,17 @@ class FitDecision:
 
 
 def decide(measured_ms: int, slot_ms: int, gap_after_ms: int, *, supports_rate: bool, rate_done: bool = False,
-           allow_borrow: bool = True, shortens_left: int = 3) -> FitDecision:
-    """Ordered ladder from the spec: native rate, gentle tempo, borrow gap, shorten+regenerate, else review."""
+           tempo_done: bool = False, allow_borrow: bool = True, shortens_left: int = 3) -> FitDecision:
+    """Ordered ladder from the spec. Each stage is applied, then the clip is measured again:
+    native rate (cap 1.25) -> gentle tempo (cap 1.15) -> borrow silence from the gap -> shorten + regenerate -> needs review."""
     over = measured_ms - slot_ms
     if over <= slot_ms * 0.01:
         return FitDecision("ok")
     ratio = measured_ms / max(slot_ms, 1)
-    if supports_rate and not rate_done and ratio <= TEMPO_TTS_CAP:
-        return FitDecision("rate", rate=round(ratio + 0.01, 3))
     if supports_rate and not rate_done:
-        r = TEMPO_TTS_CAP
-        remaining = measured_ms / r
-    else:
-        r, remaining = 1.0, measured_ms
-    t = remaining / slot_ms
-    if t <= TEMPO_FX_CAP:
-        return FitDecision("tempo", rate=r, tempo=round(t + 0.005, 3))
-    if allow_borrow and remaining / TEMPO_FX_CAP - slot_ms <= gap_after_ms:
-        need = int(remaining / TEMPO_FX_CAP - slot_ms)
-        return FitDecision("borrow", rate=r, tempo=TEMPO_FX_CAP, borrow_ms=max(0, need))
+        return FitDecision("rate", rate=round(min(ratio + 0.01, TEMPO_TTS_CAP), 3))
+    if not tempo_done:
+        return FitDecision("tempo", tempo=round(min(ratio + 0.005, TEMPO_FX_CAP), 3))
     if allow_borrow and over <= gap_after_ms:
         return FitDecision("borrow", borrow_ms=over)
     if shortens_left > 0:

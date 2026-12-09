@@ -14,8 +14,18 @@ import soxr
 
 from app.audio import ff
 from app.connectors.base import (
-    PermanentError, TranscriptionConnector, TranscriptResult, TransientError, TTSConnector, TTSRequest, TTSResult,
-    VoiceCaps, VoiceInfo, VoiceProvider, Word, AudioEvent,
+    AudioEvent,
+    PermanentError,
+    TranscriptionConnector,
+    TranscriptResult,
+    TransientError,
+    TTSConnector,
+    TTSRequest,
+    TTSResult,
+    VoiceCaps,
+    VoiceInfo,
+    VoiceProvider,
+    Word,
 )
 from app.core.text import strip_tags
 from app.core.timebase import SR

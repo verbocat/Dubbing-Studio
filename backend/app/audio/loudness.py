@@ -7,8 +7,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from app.audio import ff
-
 
 @dataclass(frozen=True)
 class Profile:

@@ -1,4 +1,3 @@
-from pathlib import Path
 
 from app.db.base import session_scope
 from app.jobs.queue import get_queue

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.api.deps import paginate, page_out, rate_limit
+from app.api.deps import page_out, paginate, rate_limit
 from app.auth import provider as auth
 from app.auth.provider import COOKIE, CurrentUser, current_user, require_roles
 from app.core.config import get_settings

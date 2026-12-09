@@ -1,0 +1,392 @@
+import { api, isAbort } from '../lib/api'
+import { BufferCache, dbToGain, getAudioContext, resumeAudio } from '../lib/audio'
+import type { MediaUrls, Segment, Track } from '../lib/types'
+import { toast } from '../state/ui'
+import type { Monitor, StudioController } from './store'
+import { segmentAt } from './store'
+
+interface TrackNode {
+  gain: GainNode
+  pan: StereoPannerNode
+}
+
+/**
+ * Playback engine. The media element (video, or audio when there is no picture) is the master clock.
+ * - Monitor "original": the media element's own sound.
+ * - Monitor "dub": each line's audio is decoded in a window around the playhead and scheduled on the shared AudioContext.
+ * - Monitor "mix": the rendered mix file, kept in sync with the clock.
+ */
+export class Engine {
+  media: HTMLVideoElement | null = null
+  private mixEl: HTMLAudioElement | null = null
+  private previewEl: HTMLAudioElement | null = null
+  urls: MediaUrls = {}
+  private raf = 0
+  private sched: ReturnType<typeof setInterval> | undefined
+  private playing = false
+  private rate = 1
+  private virtualT = 0
+  private virtualLast = 0
+  private cache = new BufferCache(40)
+  private inflight = new Map<string, Promise<AudioBuffer | null>>()
+  private scheduled = new Set<string>()
+  private sources = new Set<AudioBufferSourceNode>()
+  private epoch = 0
+  private nodes = new Map<string, TrackNode>()
+  private master: GainNode | null = null
+  private loopRange: [number, number] | null = null
+  private ac = new AbortController()
+  private onEnded = () => this.pause()
+  private lastActive: string | null = null
+
+  constructor(private ctl: StudioController) {}
+
+  /* ------------------------------------------------ wiring */
+  attach(video: HTMLVideoElement) {
+    this.media = video
+    video.addEventListener('ended', this.onEnded)
+    this.applyMonitor()
+  }
+  detach() {
+    this.media?.removeEventListener('ended', this.onEnded)
+    this.media = null
+  }
+  setUrls(u: MediaUrls) {
+    this.urls = u
+    if (this.mixEl) {
+      this.mixEl.pause()
+      this.mixEl.removeAttribute('src')
+      this.mixEl = null
+    }
+  }
+  dispose() {
+    cancelAnimationFrame(this.raf)
+    clearInterval(this.sched)
+    this.stopSources()
+    this.ac.abort()
+    this.detach()
+    if (this.mixEl) {
+      this.mixEl.pause()
+      this.mixEl.removeAttribute('src')
+      this.mixEl.load()
+    }
+    if (this.previewEl) {
+      this.previewEl.pause()
+      this.previewEl.removeAttribute('src')
+    }
+    this.cache.clear()
+    try {
+      this.master?.disconnect()
+      this.nodes.forEach((n) => (n.gain.disconnect(), n.pan.disconnect()))
+    } catch {
+      /* already disconnected */
+    }
+    this.nodes.clear()
+  }
+
+  get duration() {
+    return this.ctl.s.project?.duration ?? this.media?.duration ?? 0
+  }
+  get isPlaying() {
+    return this.playing
+  }
+  get time(): number {
+    if (this.media && this.media.readyState >= 1 && this.media.src) return this.media.currentTime
+    return this.virtualT
+  }
+
+  /* ------------------------------------------------ transport */
+  async play() {
+    if (this.playing) return
+    await resumeAudio()
+    this.playing = true
+    const t = this.time
+    if (t >= this.duration - 0.05) this.seek(0)
+    this.virtualLast = performance.now()
+    if (this.media?.src) {
+      this.media.playbackRate = Math.max(0.25, this.rate > 0 ? this.rate : 1)
+      void this.media.play().catch(() => {})
+    }
+    this.syncMix(true)
+    this.startSched()
+    cancelAnimationFrame(this.raf)
+    this.raf = requestAnimationFrame(this.tick)
+    this.emit()
+  }
+  pause() {
+    if (!this.playing && this.rate === 0) return
+    this.playing = false
+    this.rate = 1
+    this.media?.pause()
+    this.mixEl?.pause()
+    clearInterval(this.sched)
+    this.stopSources()
+    cancelAnimationFrame(this.raf)
+    this.emit()
+  }
+  toggle() {
+    if (this.playing) this.pause()
+    else void this.play()
+  }
+  seek(t: number) {
+    const c = Math.max(0, Math.min(this.duration || t, t))
+    this.virtualT = c
+    if (this.media?.src && this.media.readyState >= 1) this.media.currentTime = c
+    if (this.mixEl) this.mixEl.currentTime = c
+    this.stopSources()
+    this.publish(c)
+  }
+  step(dt: number) {
+    this.seek(this.time + dt)
+  }
+  /** J / K / L: repeat to speed up. */
+  shuttle(dir: 1 | -1 | 0) {
+    if (dir === 0) return this.pause()
+    let r = this.rate
+    if (!this.playing) r = 0
+    if (dir > 0) r = r < 0 ? (r === -1 ? 0 : r / 2) : r === 0 ? 1 : Math.min(8, r * 2)
+    else r = r > 0 ? (r === 1 ? 0 : r / 2) : r === 0 ? -1 : Math.max(-8, r * 2)
+    if (r === 0) return this.pause()
+    this.rate = r
+    this.stopSources()
+    if (!this.playing) {
+      this.playing = true
+      void resumeAudio()
+      this.virtualLast = performance.now()
+      this.raf = requestAnimationFrame(this.tick)
+    }
+    if (this.media?.src) {
+      if (r > 0) {
+        this.media.playbackRate = r
+        void this.media.play().catch(() => {})
+      } else this.media.pause()
+    }
+    this.syncMix(true)
+    if (r === 1) this.startSched()
+    else clearInterval(this.sched)
+    this.emit()
+  }
+  loopSegment(range: [number, number] | null) {
+    this.loopRange = range
+    this.ctl.set({ loop: !!range })
+    if (range) {
+      this.seek(range[0])
+      void this.play()
+    }
+  }
+  get looping() {
+    return !!this.loopRange
+  }
+
+  private emit() {
+    this.listeners.forEach((f) => f(this.playing))
+  }
+  private listeners = new Set<(p: boolean) => void>()
+  onPlayState(f: (p: boolean) => void) {
+    this.listeners.add(f)
+    return () => void this.listeners.delete(f)
+  }
+
+  /* ------------------------------------------------ clock */
+  private tick = () => {
+    if (!this.playing) return
+    const now = performance.now()
+    const dt = (now - this.virtualLast) / 1000
+    this.virtualLast = now
+    const useMedia = !!(this.media?.src && this.media.readyState >= 1)
+    let t: number
+    if (this.rate < 0) {
+      t = Math.max(0, this.time + dt * this.rate)
+      if (useMedia) this.media!.currentTime = t
+      this.virtualT = t
+      if (t <= 0) this.pause()
+    } else if (useMedia) {
+      t = this.media!.currentTime
+    } else {
+      this.virtualT += dt * this.rate
+      t = this.virtualT
+      if (this.duration && t >= this.duration) {
+        t = this.duration
+        this.virtualT = t
+        this.pause()
+      }
+    }
+    if (this.loopRange && t >= this.loopRange[1]) {
+      this.seek(this.loopRange[0])
+      t = this.loopRange[0]
+    }
+    this.syncMix(false)
+    this.publish(t)
+    this.raf = requestAnimationFrame(this.tick)
+  }
+  private publish(t: number) {
+    this.ctl.playhead.set(t)
+    const seg = segmentAt(this.ctl.s.segments, t)
+    const id = seg?.id ?? null
+    if (id !== this.lastActive) {
+      this.lastActive = id
+      this.ctl.set({ activeId: id })
+    }
+  }
+
+  /* ------------------------------------------------ monitor */
+  setMonitor(m: Monitor) {
+    if (m === 'mix' && !this.urls.mix) {
+      toast.warn('The final mix has not been rendered yet. It is made after sign-off, so you will hear the dub only for now.')
+      m = 'dub'
+    }
+    this.ctl.set({ monitor: m })
+    this.applyMonitor()
+    this.stopSources()
+    this.syncMix(true)
+    if (this.playing && m === 'dub') this.startSched()
+  }
+  applyMonitor() {
+    const m = this.ctl.s.monitor
+    if (this.media) this.media.muted = m !== 'original'
+  }
+  private syncMix(force: boolean) {
+    const m = this.ctl.s.monitor
+    if (m !== 'mix' || !this.urls.mix) {
+      this.mixEl?.pause()
+      return
+    }
+    if (!this.mixEl) {
+      this.mixEl = new Audio(this.urls.mix)
+      this.mixEl.preload = 'auto'
+    }
+    const el = this.mixEl
+    const t = this.time
+    if (force || Math.abs(el.currentTime - t) > 0.15) el.currentTime = t
+    el.playbackRate = this.rate > 0 ? this.rate : 1
+    if (this.playing && this.rate > 0) void el.play().catch(() => {})
+    else el.pause()
+  }
+
+  /* ------------------------------------------------ dub scheduler */
+  private startSched() {
+    clearInterval(this.sched)
+    this.sched = setInterval(() => this.schedule(), 200)
+    this.schedule()
+  }
+  private stopSources() {
+    this.epoch++
+    this.scheduled.clear()
+    this.sources.forEach((s) => {
+      try {
+        s.stop()
+      } catch {
+        /* already stopped */
+      }
+    })
+    this.sources.clear()
+  }
+  private trackNode(id: string): TrackNode {
+    let n = this.nodes.get(id)
+    if (!n) {
+      const ctx = getAudioContext()
+      if (!this.master) {
+        this.master = ctx.createGain()
+        this.master.connect(ctx.destination)
+      }
+      const gain = ctx.createGain()
+      const pan = ctx.createStereoPanner()
+      gain.connect(pan)
+      pan.connect(this.master)
+      n = { gain, pan }
+      this.nodes.set(id, n)
+    }
+    return n
+  }
+  /** Apply track gain / pan / mute / solo from the mixer tab to live nodes. */
+  applyTracks(tracks: Track[]) {
+    const anySolo = tracks.some((t) => t.solo)
+    for (const t of tracks) {
+      const n = this.trackNode(t.id)
+      const audible = !t.mute && (!anySolo || t.solo)
+      n.gain.gain.value = audible ? dbToGain(t.gain_db) : 0
+      n.pan.pan.value = t.pan
+    }
+  }
+  private async buffer(seg: Segment): Promise<AudioBuffer | null> {
+    const key = `${seg.id}:${seg.active_audio_id}`
+    const hit = this.cache.get(key)
+    if (hit) return hit
+    const run = this.inflight.get(key)
+    if (run) return run
+    const p = (async () => {
+      try {
+        const u = await api.get<{ url: string }>(`/projects/${this.ctl.pid}/segments/${seg.id}/audio-url`, { signal: this.ac.signal, quiet: true })
+        const res = await fetch(u.url, { signal: this.ac.signal })
+        const ab = await res.arrayBuffer()
+        const buf = await getAudioContext().decodeAudioData(ab)
+        this.cache.set(key, buf)
+        return buf
+      } catch (e) {
+        if (!isAbort(e)) console.debug('clip decode failed', seg.id)
+        return null
+      } finally {
+        this.inflight.delete(key)
+      }
+    })()
+    this.inflight.set(key, p)
+    return p
+  }
+  private schedule() {
+    if (!this.playing || this.ctl.s.monitor !== 'dub' || this.rate !== 1) return
+    const t = this.time
+    const ctx = getAudioContext()
+    const epoch = this.epoch
+    const segs = this.ctl.s.segments
+    this.applyTracks(this.ctl.s.tracks)
+    for (const seg of segs) {
+      if (seg.start > t + 10) break
+      if (!seg.has_audio) continue
+      if (seg.end + 1 < t) continue
+      const key = `${seg.id}:${seg.active_audio_id}:${epoch}`
+      if (this.scheduled.has(key)) continue
+      if (seg.start > t + 2.5) {
+        void this.buffer(seg) // prefetch only
+        continue
+      }
+      this.scheduled.add(key)
+      void this.buffer(seg).then((buf) => {
+        if (!buf || epoch !== this.epoch || !this.playing) return
+        const now = this.time
+        const offset = Math.max(0, now - seg.start)
+        if (offset >= buf.duration) return
+        const src = ctx.createBufferSource()
+        src.buffer = buf
+        const g = ctx.createGain()
+        g.gain.value = dbToGain(seg.gain_db || 0)
+        src.connect(g)
+        g.connect(this.trackNode(seg.track_id ?? '_none').gain)
+        const when = ctx.currentTime + Math.max(0, seg.start - now)
+        src.start(when, offset)
+        this.sources.add(src)
+        src.onended = () => this.sources.delete(src)
+      })
+    }
+  }
+
+  /* ------------------------------------------------ one-off clip preview */
+  async previewUrl(url: string) {
+    await resumeAudio()
+    if (!this.previewEl) this.previewEl = new Audio()
+    this.previewEl.pause()
+    this.previewEl.src = url
+    this.previewEl.currentTime = 0
+    await this.previewEl.play().catch(() => {})
+  }
+  stopPreview() {
+    this.previewEl?.pause()
+  }
+  async previewSegment(segId: string) {
+    try {
+      const u = await api.get<{ url: string }>(`/projects/${this.ctl.pid}/segments/${segId}/audio-url`, { signal: this.ac.signal })
+      await this.previewUrl(u.url)
+    } catch {
+      /* toast shown by the client */
+    }
+  }
+}
