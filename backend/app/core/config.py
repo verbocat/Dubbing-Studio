@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ROOT / ".env", extra="ignore")
 
-    database_url: str = f"sqlite:///{(ROOT / 'data' / 'dubbing.db').as_posix()}"
+    database_url: str = ""  # blank = SQLite file inside data_dir
     data_dir: Path = ROOT / "data"
     secret_key: str = "dev-only-change-me"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
@@ -54,6 +54,8 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     s = Settings()
     s.data_dir.mkdir(parents=True, exist_ok=True)
+    if not s.database_url:
+        s.database_url = f"sqlite:///{(s.data_dir / 'dubbing.db').as_posix()}"
     s.media_dir.mkdir(parents=True, exist_ok=True)
     s.tmp_dir.mkdir(parents=True, exist_ok=True)
     return s

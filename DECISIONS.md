@@ -6,3 +6,4 @@
 - Circuit-open is a retryable error, so jobs back off instead of failing.
 - Real connectors are written from docs and not verified with live keys.
 - Timeline is a custom canvas; WaveSurfer only in the linguist player.
+- Alembic: `alembic upgrade head` from `backend/` (initial migration 0001). `init_db()` still calls `create_all` for dev/tests; use Alembic for Postgres and any persistent deployment. DATABASE_URL defaults to SQLite inside DATA_DIR.

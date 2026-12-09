@@ -245,7 +245,7 @@ def build_clips(db: Session, p: Project) -> list[mixer.ClipSpec]:
         if not a or not st.exists(a.storage_key):
             continue
         clips.append(mixer.ClipSpec(track_id=s.track_id or default_track, start_ms=s.start_ms, path=str(st.path(a.storage_key)),
-                                    gain_db=s.gain_db, fade_out_ms=s.cut_off_ms or 0, seg_id=s.id))
+                                    gain_db=s.gain_db, fade_out_ms=max(s.cut_off_ms or 0, s.fade_out_ms or 0), fade_in_ms=s.fade_in_ms or 0, seg_id=s.id))
     return clips
 
 

@@ -31,7 +31,7 @@ from app.storage.local import get_storage, sign_url
 
 router = APIRouter(tags=["segments"])
 KINDS = ("dialogue", "background_voice", "effort_non_speech")
-EDITABLE = {"translation", "start", "end", "speaker_id", "track_id", "kind", "speed", "gain_db", "voice_override_id", "delivery", "cut_off_ms", "text"}
+EDITABLE = {"translation", "start", "end", "speaker_id", "track_id", "kind", "speed", "gain_db", "voice_override_id", "delivery", "cut_off_ms", "fade_in_ms", "fade_out_ms", "text"}
 
 
 # ----------------------------------------------------------------------------- output shape
@@ -53,7 +53,7 @@ def seg_out(seg: Segment, spk: dict[str, Speaker] | None = None, voices: dict[st
         "translation": seg.translation,
         "speaker_id": seg.speaker_id, "track_id": seg.track_id, "idx": seg.idx, "kind": seg.kind, "status": seg.status,
         "status_reason": seg.status_reason, "revision": seg.revision, "delivery": seg.delivery or {}, "voice_override_id": seg.voice_override_id,
-        "speed": seg.speed, "gain_db": seg.gain_db, "overlap_group_id": seg.overlap_group_id, "suspect_overlap": seg.suspect_overlap,
+        "speed": seg.speed, "gain_db": seg.gain_db, "fade_in_ms": seg.fade_in_ms or 0, "fade_out_ms": seg.fade_out_ms or 0, "overlap_group_id": seg.overlap_group_id, "suspect_overlap": seg.suspect_overlap,
         "cut_off_ms": seg.cut_off_ms, "audio_stale": seg.audio_stale, "active_audio_id": seg.active_audio_id, "has_audio": bool(seg.active_audio_id),
         "approved_revision": seg.approved_revision, "changed_since_approval": bool(seg.approved_revision and seg.approved_revision != seg.revision),
         "locked": seg.locked, "lock_user_id": seg.lock_user_id if seg.lock_expires and seg.lock_expires > now() else None,
@@ -168,6 +168,9 @@ def apply_edit(db: Session, a: Access, s: Segment, body: dict, reason: str = "")
             if v != getattr(s, key):
                 setattr(s, key, v)
                 ch.add(key if key == "speed" else "gain_db")
+    for fk in ("fade_in_ms", "fade_out_ms"):
+        if fk in body:
+            setattr(s, fk, max(0, min(5000, int(body[fk]))))
     if "cut_off_ms" in body:
         s.cut_off_ms = max(0, min(2000, int(body["cut_off_ms"])))
         ch.add("cut_off_ms")

@@ -36,7 +36,8 @@ class ClipSpec:
     start_ms: int
     path: str
     gain_db: float = 0.0
-    fade_out_ms: int = 0  # interruption cut-off
+    fade_out_ms: int = 0  # interruption cut-off / user fade
+    fade_in_ms: int = 0
     secondary: bool = False  # sits behind another line (-6 dB)
     seg_id: str = ""
 
@@ -79,6 +80,10 @@ def _load_clip(c: ClipSpec) -> np.ndarray:
     if x.shape[1] == 1:
         x = np.repeat(x, 2, axis=1)
     x = x[:, :2] * _db(c.gain_db + (-6.0 if c.secondary else 0.0))
+    if c.fade_in_ms:
+        n = min(len(x), int(SR * c.fade_in_ms / 1000))
+        if n:
+            x[:n] *= np.linspace(0, 1, n, dtype=np.float32)[:, None]
     if c.fade_out_ms:
         n = min(len(x), int(SR * c.fade_out_ms / 1000))
         x[-n:] *= np.linspace(1, 0, n, dtype=np.float32)[:, None]

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import rate_limit
 from app.api.segments import apply_edit, ctx, load_seg, seg_out
 from app.audio import ff
-from app.auth.provider import Access, get_access
+from app.auth.provider import Access, CurrentUser, current_user, get_access
 from app.connectors import registry
 from app.connectors.base import run_connector
 from app.core.errors import ApiError, not_found
@@ -83,7 +83,7 @@ def patch_track(tid: str, body: dict, a: Access = Depends(get_access), db: Sessi
 
 
 @router.delete("/projects/{project_id}/tracks/{tid}")
-def delete_track(tid: str, body: dict | None = None, a: Access = Depends(get_access), db: Session = Depends(get_db)):
+def delete_track(tid: str, a: Access = Depends(get_access), db: Session = Depends(get_db)):
     a.require_manage()
     t = db.get(Track, tid)
     if not t or t.project_id != a.project.id:
@@ -321,3 +321,35 @@ def serve_file(key: str, exp: int, uid: str, sig: str, request: Request):
 
 
 _ = (SessionLocal, Project, s_to_ms)
+
+
+@router.get("/loudness-profiles")
+def loudness_profiles(user: CurrentUser = Depends(current_user)):
+    from app.audio.loudness import PROFILES
+
+    return {"items": [{"id": k, "target_lufs": v.target_lufs, "tol_lu": v.tol_lu, "true_peak_max": v.true_peak_max} for k, v in PROFILES.items()]
+            + [{"id": "custom", "target_lufs": None, "tol_lu": None, "true_peak_max": None}]}
+
+
+@router.get("/projects/{project_id}/segments/{sid}/words")
+def segment_words(sid: str, a: Access = Depends(get_access), db: Session = Depends(get_db)):
+    """Source word timings inside this line, in seconds, for word-level navigation."""
+    s = load_seg(db, a, sid)
+    return {"items": [{"text": w.get("text", ""), "start": ms_to_s(int(w.get("start_ms", 0))), "end": ms_to_s(int(w.get("end_ms", 0)))}
+                      for w in (s.words or []) if isinstance(w, dict)]}
+
+
+@router.post("/projects/estimate")
+def project_estimate(body: dict, user: CurrentUser = Depends(current_user)):
+    """Rough cost before a project exists: from media length, mode and chosen connectors. Fakes cost nothing."""
+    minutes = max(0.0, float(body.get("duration_s", 0)) / 60)
+    mode = body.get("mode", "ai_only")
+    rates = {"separation": 0.02, "transcription": 0.40 / 60, "translation": 0.05, "llm": 0.04, "tts": 0.18}
+    lines = []
+    total = 0.0
+    for kind, per_min in rates.items():
+        name = registry.configured_name(kind)
+        cost = 0.0 if name == "fake" else round(minutes * per_min * (1.5 if mode != "ai_only" and kind in ("llm", "tts") else 1), 3)
+        total += cost
+        lines.append({"service": kind, "provider": name, "usd": cost})
+    return {"minutes": round(minutes, 2), "lines": lines, "total_usd": round(total, 3), "note": "Estimate only; fake connectors are free."}

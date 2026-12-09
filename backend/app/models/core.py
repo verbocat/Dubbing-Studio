@@ -148,6 +148,8 @@ class Segment(Base):
     overlap_group_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     suspect_overlap: Mapped[bool] = mapped_column(Boolean, default=False)
     cut_off_ms: Mapped[int] = mapped_column(Integer, default=0)
+    fade_in_ms: Mapped[int] = mapped_column(Integer, default=0)
+    fade_out_ms: Mapped[int] = mapped_column(Integer, default=0)
     audio_stale: Mapped[bool] = mapped_column(Boolean, default=True)
     active_audio_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     approved_revision: Mapped[int] = mapped_column(Integer, default=0)
