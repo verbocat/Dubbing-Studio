@@ -1,0 +1,26 @@
+# Connector selection. Change one line to switch provider. "fake" = zero spend, deterministic.
+# For real use set the defaults below (see CONNECTORS.md) and add keys to .env (names in .env.example).
+separation:
+  use: fake            # local_demucs (default for real use) | local_inworld | remote_http | fake
+  options:
+    local_demucs: {model: htdemucs, device: auto, segment: 7}
+    remote_http: {url: "", token: ""}
+transcription:
+  use: fake            # elevenlabs_scribe (default for real use) | google_stt | fake
+  options:
+    elevenlabs_scribe: {model: scribe_v2}
+    google_stt: {model: chirp_2, location: global}
+translation:
+  use: fake            # google_translate | fake
+llm:
+  use: fake            # gemini | fake
+  options:
+    gemini: {model: gemini-2.5-flash}
+tts:
+  use: fake            # elevenlabs_tts | google_tts | fake
+  options:
+    elevenlabs_tts: {model: eleven_v3}
+voices:
+  use: fake            # elevenlabs_voices | google_voices | fake
+qc:
+  roundtrip_transcriber: transcription   # which connector kind does round-trip checks
