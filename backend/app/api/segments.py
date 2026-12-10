@@ -486,7 +486,7 @@ def _regen(db: Session, a: Access, ids: list[str]) -> str:
         if s:
             s.audio_stale = True
             s.fit = {**(s.fit or {}), "force_tts": True}
-    j = get_queue().enqueue(db, a.project.id, {"segment_ids": ids, "only_steps": ["voice", "fit_audio"], "draft": True}, a.user.id, kind="regen")
+    j = get_queue().enqueue(db, a.project.id, {"segment_ids": ids, "only_steps": ["voice", "fit_audio", "mix"], "draft": True}, a.user.id, kind="regen")
     return j.id
 
 

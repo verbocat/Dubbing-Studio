@@ -29,6 +29,7 @@ export default function Studio() {
   const abIdx = useRef(0)
 
   useEffect(() => {
+    engine.revive()
     void ctl.loadAll()
     return () => {
       void ctl.flushNow()
@@ -51,6 +52,7 @@ export default function Studio() {
     if (e.type === 'job' && (e.data.status === 'done' || e.data.status === 'failed')) {
       ctl.set((s) => ({ jobsRunning: Math.max(0, s.jobsRunning - 1) }))
       ctl.refreshSegments()
+      window.dispatchEvent(new Event('studio-media-changed'))
     } else if (e.type === 'step' && e.data.status === 'done') ctl.refreshSegments()
     else if (e.type === 'error') {
       toast.error(String(e.data.message ?? 'A background job failed.'))

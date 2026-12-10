@@ -82,6 +82,11 @@ export class Engine {
       /* already disconnected */
     }
     this.nodes.clear()
+    this.master = null // a disconnected output node must never be reused
+  }
+  /** React (StrictMode / hot reload) can re-run effects on an engine that was just disposed: make it usable again. */
+  revive() {
+    if (this.ac.signal.aborted) this.ac = new AbortController()
   }
 
   get duration() {

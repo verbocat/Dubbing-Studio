@@ -35,3 +35,20 @@ def test_words_fades_profiles_estimate_and_track_delete(client, tmp_path):  # no
     assert est["total_usd"] == 0 and len(est["lines"]) == 5
     tr = client.get(f"/api/dub/v2/projects/{pid}/tracks").json()["items"]
     assert client.delete(f"/api/dub/v2/projects/{pid}/tracks/{tr[0]['id']}").status_code in (200, 409)
+
+
+def test_regenerate_rebuilds_the_mix(client, tmp_path):  # noqa: F811
+    from app.db.base import session_scope
+    from app.models import JobStep
+
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    seg = client.get(f"/api/dub/v2/projects/{pid}/segments").json()["items"][0]
+    jid = client.post(f"/api/dub/v2/projects/{pid}/segments/{seg['id']}/regenerate").json()["job_id"]
+    drain()
+    with session_scope() as s:
+        steps = {x.step: x.status for x in s.query(JobStep).filter_by(job_id=jid)}
+    assert steps["voice"] == "done" and steps["fit_audio"] == "done" and steps["mix"] == "done"

@@ -78,9 +78,12 @@ export default function Player() {
     }
     void load(true)
     const timer = setInterval(() => void load(false), 10 * 60 * 1000)
+    const again = () => void load(false) // a job finished: the mix file may have changed
+    window.addEventListener('studio-media-changed', again)
     return () => {
       ac.abort()
       clearInterval(timer)
+      window.removeEventListener('studio-media-changed', again)
     }
   }, [ctl, engine])
 
