@@ -18,10 +18,19 @@ def W(t, s, e, spk="a"):
 
 
 def test_segment_speaker_change_and_pause():
-    ws = [W("hello", 0, 400), W("there.", 450, 900), W("hi", 950, 1300, "b"), W("again", 3000, 3400, "b")]
+    ws = [W("hello", 0, 400), W("there.", 450, 900), W("hi", 950, 1300, "b"), W("again", 6000, 6400, "b")]
     segs = segmenter.segment(ws)
-    assert [s.speaker for s in segs] == ["a", "b", "b"]
+    assert [s.speaker for s in segs] == ["a", "b", "b"]  # a long silence still starts a new segment
     assert segs[1].end_ms <= segs[2].start_ms
+
+
+def test_same_speaker_lines_join_until_someone_else_speaks():
+    ws = [W("Wow.", 0, 500), W("It's", 1400, 1700), W("so", 1750, 1900), W("cool.", 1950, 2400), W("Can", 3200, 3400),
+          W("I", 3450, 3500), W("play?", 3550, 4000), W("Sure.", 4400, 4900, "b"), W("Okay.", 5300, 5700), W("Yes.", 6100, 6500, "b")]
+    segs = segmenter.segment(ws)
+    assert [(s.speaker, s.text) for s in segs] == [("a", "Wow. It's so cool. Can I play?"), ("b", "Sure."), ("a", "Okay."), ("b", "Yes.")]
+    far = segmenter.segment(ws, segmenter.SegConfig(merge_gap_ms=0))  # the old behaviour is one setting away
+    assert len(far) > len(segs)
 
 
 def test_segment_hard_max_split():

@@ -16,6 +16,7 @@ class SegConfig:
     tiny_ms: int = 500
     min_gap_ms: int = 10
     overlap_gap_ms: int = 300  # speaker switch under this gap is a suspect overlap
+    merge_gap_ms: int = 2000  # same speaker, nobody else in between, pause under this: keep it as one segment
 
 
 @dataclass
@@ -93,6 +94,17 @@ def segment(words: list[Word], cfg: SegConfig | None = None) -> list[SegDraft]:
             and merged[1].end_ms - merged[0].start_ms <= cfg.max_ms:
         merged[1] = _mk(merged[0].words + merged[1].words)
         merged.pop(0)
+
+    # one speaker talking on until somebody else speaks is one segment (as long as it still fits the max length)
+    joined: list[SegDraft] = []
+    for s in sorted(merged, key=lambda x: (x.start_ms, x.end_ms)):
+        last = joined[-1] if joined else None
+        if last and last.speaker == s.speaker and 0 <= s.start_ms - last.end_ms <= cfg.merge_gap_ms \
+                and s.end_ms - last.start_ms <= cfg.max_ms:
+            joined[-1] = _mk(last.words + s.words)
+        else:
+            joined.append(s)
+    merged = joined
 
     # same-speaker min gap; different-speaker overlap suspicion
     by_spk: dict[str, SegDraft] = {}

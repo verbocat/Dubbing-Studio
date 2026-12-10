@@ -150,6 +150,7 @@ export interface Voice {
   caps: Record<string, any>
   source: 'library' | 'clone' | string
   in_account: boolean
+  usable?: boolean
   project_id: string | null
   owner_id: string | null
   shared: boolean

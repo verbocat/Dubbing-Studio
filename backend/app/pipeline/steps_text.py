@@ -1,6 +1,7 @@
 """Steps 7-9: translate (+7b delivery), timing fit (text stage), review gate."""
 from __future__ import annotations
 
+import json
 import logging
 
 from sqlalchemy.orm import Session
@@ -39,7 +40,44 @@ def h_translate(db, c: Ctx) -> str:
     p = db.get(Project, c.project_id)
     tr = registry.get("translation")
     texts = [(s.id, s.text, s.translation if s.revision > 1 else "") for s in _segs(db, p.id)]
-    return content_hash("translate", c.chain, texts, p.dub_lang, p.subtitle_langs, p.glossary, tr.name, p.mode)
+    return content_hash("translate", c.chain, texts, p.dub_lang, p.subtitle_langs, p.glossary, tr.name, p.mode,
+                        registry.get("llm").name, _natural(p), "adapt1")
+
+
+def _natural(p: Project) -> bool:
+    return (p.settings or {}).get("natural_adaptation", True) is not False
+
+
+def _adapt(db: Session, c: Ctx, p: Project, llm, segs: list[Segment], todo: list[Segment], spk: dict, L) -> int:
+    """Rewrite the literal translations so they sound like real speech. The whole conversation goes in, in order, so replies
+    fit questions and names stay the same. A failure here is never fatal: the literal translation stays."""
+    done = {s.id for s in todo}
+    n = 0
+    for i in range(0, len(segs), BATCH * 2):
+        c.check()
+        chunk = [s for s in segs[i:i + BATCH * 2] if s.id in done and s.translation.strip()]
+        if not chunk:
+            continue
+        lines = []
+        for s in chunk:
+            sp = spk.get(s.speaker_id)
+            lines.append({"id": s.id, "speaker": (sp.name or sp.label) if sp else "", "gender": (sp.gender if sp else "") or "",
+                          "age": (sp.age if sp else "") or "", "feeling": (sp.notes if sp else "") or "",
+                          "original": s.text, "literal": s.translation, "max_chars": timing.budget_chars(s.dur_ms, L.cps)})
+        try:
+            got = run_connector(llm, "adapt_dialogue", lambda: llm.adapt_dialogue(lines, p.source_lang, p.dub_lang, p.glossary or []),
+                                cache_key=content_hash("adapt1", c.chain, llm.name, lines, p.dub_lang),
+                                units=sum(len(x["literal"]) for x in lines), project_id=p.id, job_id=c.job_id,
+                                encode=lambda r: json.dumps(r, ensure_ascii=False).encode(), decode=lambda b: json.loads(b.decode()))
+        except (TransientError, PermanentError, ValueError) as exc:
+            log.warning("natural rewrite skipped: %s: %s", type(exc).__name__, exc)
+            continue
+        for s in chunk:
+            new = (got.get(s.id) or "").strip()
+            if new and new != s.translation:
+                s.translation = new
+                n += 1
+    return n
 
 
 def run_translate(db: Session, c: Ctx) -> dict:
@@ -73,6 +111,7 @@ def run_translate(db: Session, c: Ctx) -> dict:
             else:
                 s.status, s.status_reason = "needs_review", "translation came back empty"
         c.progress(0.5 * (i + len(chunk)) / max(len(todo), 1), "Translating")
+    adapted = _adapt(db, c, p, llm, segs, todo, spk, L) if todo and _natural(p) else 0
     # extra subtitle languages (text only)
     for lang in p.subtitle_langs or []:
         if lang == p.dub_lang:
@@ -111,7 +150,7 @@ def run_translate(db: Session, c: Ctx) -> dict:
         s.delivery = dsvc.clean(d.model_dump(), "ai")
         if k % 5 == 0:
             c.progress(0.5 + 0.5 * k / max(len(segs), 1), "Analysing delivery")
-    return {"translated": len(todo)}
+    return {"translated": len(todo), "made_natural": adapted}
 
 
 def h_fit_text(db, c: Ctx) -> str:

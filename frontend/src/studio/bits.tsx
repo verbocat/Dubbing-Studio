@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { api } from '../lib/api'
 import { useSel } from '../lib/store'
 import type { DiffOp, Page, Segment, Voice } from '../lib/types'
@@ -72,7 +72,7 @@ export function useMyVoices() {
       on = false
     }
   }, [])
-  return v
+  return useMemo(() => v.filter((x) => x.usable !== false), [v]) // only voices the connected service can really speak
 }
 
 export const EMOTIONS = ['neutral', 'happy', 'sad', 'angry', 'excited', 'whispers', 'laughs', 'sighs', 'curious', 'sarcastic', 'fearful', 'calm']

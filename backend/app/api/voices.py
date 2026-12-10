@@ -40,7 +40,7 @@ def voice_out(v: Voice, db: Session, user: CurrentUser | None = None) -> dict:
     lib = db.query(VoiceLibraryItem).filter_by(voice_id=v.id).first()
     return {"id": v.id, "provider": v.provider, "name": v.name, "languages": v.languages, "gender": v.gender, "age": v.age, "accent": v.accent,
             "preview_url": v.preview_url, "licence": v.licence, "caps": v.caps, "source": v.source, "in_account": v.in_account,
-            "project_id": v.project_id, "owner_id": v.owner_id, "shared": v.shared, "favourite": v.favourite, "tags": v.tags, "notes": v.notes,
+            "usable": vsvc.usable(v), "project_id": v.project_id, "owner_id": v.owner_id, "shared": v.shared, "favourite": v.favourite, "tags": v.tags, "notes": v.notes,
             "consent": bool(v.consent_id), "consent_id": v.consent_id, "last_used": v.last_used.isoformat() if v.last_used else None,
             "created_at": v.created_at.isoformat(), "projects_using": uses, "spend_usd": round(lib.spend_usd, 3) if lib else 0.0}
 

@@ -212,6 +212,10 @@ class LLMConnector(Connector):
     def transcribe_overlap(self, audio_path: str, speakers: list[str]) -> dict[str, str]:  # assisted split
         return {}
 
+    def adapt_dialogue(self, lines: list[dict], src: str, dst: str, glossary: list[dict] | None = None) -> dict[str, str]:
+        """Rewrite literal translations the way a native speaker would say them (id -> text). Default: leave them as they are."""
+        return {}
+
 
 class TTSConnector(Connector):
     kind = "tts"

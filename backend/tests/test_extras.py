@@ -249,3 +249,76 @@ def test_sound_line_switches_to_the_original_sound_when_its_text_is_cleared(clie
     drain()
     got = _audio_of(sid)
     assert got and got[0] == "original"
+
+
+def test_natural_rewrite_replaces_the_literal_translation(client, tmp_path, monkeypatch):  # noqa: F811
+    from app.connectors.fakes import FakeLLM
+    from app.db.base import session_scope
+    from app.models import Segment
+
+    seen = {}
+
+    def adapt(self, lines, src, dst, glossary=None):
+        seen["lines"] = lines
+        return {x["id"]: "NATURAL " + x["literal"] for x in lines}
+
+    monkeypatch.setattr(FakeLLM, "adapt_dialogue", adapt)
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    with session_scope() as s:
+        texts = [x.translation for x in s.query(Segment).filter_by(project_id=pid, kind="dialogue")]
+    assert texts and all(t.startswith("NATURAL ") for t in texts)
+    assert all({"original", "literal", "max_chars", "gender", "age"} <= set(x) for x in seen["lines"])
+
+
+def test_natural_rewrite_failure_keeps_the_literal_translation(client, tmp_path, monkeypatch):  # noqa: F811
+    from app.connectors.base import PermanentError
+    from app.connectors.fakes import FakeLLM
+    from app.db.base import session_scope
+    from app.models import Segment
+
+    def boom(self, *a, **k):
+        raise PermanentError("model not found")
+
+    monkeypatch.setattr(FakeLLM, "adapt_dialogue", boom)
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    with session_scope() as s:
+        segs = s.query(Segment).filter_by(project_id=pid, kind="dialogue").all()
+    assert segs and all(x.translation.strip() for x in segs)
+
+
+def test_gemini_rewrite_reads_ids_and_ignores_junk(monkeypatch):
+    from app.connectors.real.google import Gemini
+
+    g = Gemini.__new__(Gemini)
+    monkeypatch.setattr(Gemini, "_obj", lambda self, p, a=None: {"lines": [{"id": "a", "text": " [laughs] नमस्ते "}, {"id": "b", "text": ""}, "x", {"text": "no id"}]})
+    out = g.adapt_dialogue([{"id": "a", "literal": "x"}, {"id": "b", "literal": "y"}], "en", "hi")
+    assert out == {"a": "नमस्ते"}
+
+
+def test_two_children_do_not_get_a_grown_up_voice_or_the_same_voice():
+    from app.models import Speaker, Voice
+    from app.services import voice_match as vm
+
+    def voice(i, name, age, style, langs=("hi",)):
+        return Voice(id=i, provider="fake", name=name, gender="female", age=age, accent="", languages=list(langs), caps={"style": style},
+                     source="library", in_account=True, tags=[])
+
+    cat = [voice("a", "Jessica - Playful, Bright, Warm", "young", "cute conversational youthful"),
+           voice("b", "Sarah - Mature, Reassuring, Confident", "young", "professional entertainment"),
+           voice("c", "Laura - Enthusiast, Quirky Attitude", "young", "sassy social_media", langs=("en",))]
+    taken: set[str] = set()
+    got = []
+    for _ in range(2):
+        spk = Speaker(gender="female", age="child", notes="excited, joyful, curious, playful")
+        v, _pts, _why = vm.pick(cat, spk, "hi", taken)
+        taken.add(v.id)
+        got.append(v.name.split(" - ")[0])
+    assert got == ["Jessica", "Laura"], got

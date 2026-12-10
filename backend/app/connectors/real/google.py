@@ -192,6 +192,22 @@ class Gemini(LLMConnector):
              f'Return JSON {{"options": [{n} strings]}}.')
         return [strip_tags(str(o)) for o in self._obj(p).get("options", [])][:n] or [text]
 
+    def adapt_dialogue(self, lines, src, dst, glossary=None) -> dict[str, str]:
+        p = (f"You are a senior dubbing script writer for {dst}. Below is a conversation, in order. Each line has the {src} original and a "
+             f"literal machine translation. Rewrite every line the way a real native {dst} speaker of that person's age and gender would say "
+             "it in everyday life: natural, idiomatic, warm, never word for word. Children speak simply and playfully. Use the right "
+             "grammatical gender for the speaker. Everyday English words people really use (toy, teddy, cool, best friend, sorry) may stay "
+             f"as they are, written in the {dst} script. Keep the meaning, names, numbers and the feeling. Answers must fit the question "
+             "before them, and the same thing gets the same name through the whole conversation. Each line must stay within its max_chars "
+             "(a hard limit, the voice has to say it in the same time as the original). Add no explanations. "
+             f"Glossary (use these terms): {glossary or []}. Lines: {json.dumps(lines, ensure_ascii=False)}. "
+             'Return JSON {"lines": [{"id": str, "text": str}]} with one entry for every id.')
+        out: dict[str, str] = {}
+        for x in self._obj(p).get("lines", []):
+            if isinstance(x, dict) and x.get("id") and str(x.get("text", "")).strip():
+                out[str(x["id"])] = strip_tags(str(x["text"])).strip()
+        return out
+
     def analyze_delivery(self, audio_path, text, translation, context, profile) -> Delivery:
         p = (f"Analyse the delivery of this line from the audio. Source: {text!r}. Translation: {translation!r}. Context: {context}. "
              f"Speaker: {profile}. Return JSON with emotion, intensity(0-3), pace(slow|normal|fast), volume(whisper|normal|shout), "

@@ -91,6 +91,7 @@ function BatchDialog({ onClose }: { onClose: () => void }) {
       <Field label="Apply a voice to all lines of this speaker" htmlFor="b-vo">
         <select id="b-vo" className="kt-select" value={voice} onChange={(e) => setVoice(e.target.value)}>
           <option value="">Choose a voice</option>
+          <option value="__own__">Speaker's own voice (remove line voices)</option>
           {voices.map((v) => (
             <option key={v.id} value={v.id}>
               {v.name}
@@ -101,7 +102,7 @@ function BatchDialog({ onClose }: { onClose: () => void }) {
       <Button
         disabled={!voice}
         onClick={async () => {
-          const r = await ctl.post<{ count: number }>('/segments/bulk', { speaker_id: sp, action: 'voice', value: { value: voice } })
+          const r = await ctl.post<{ count: number }>('/segments/bulk', { speaker_id: sp, action: 'voice', value: { value: voice === '__own__' ? null : voice } })
           if (r) done(`Voice applied to ${r.count} lines. Regenerate them to hear it.`)
         }}
       >

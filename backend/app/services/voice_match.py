@@ -15,10 +15,14 @@ from app.services import voices as vsvc
 
 AGE_RANK = {"child": 0, "kid": 0, "teen": 1, "young": 1, "youth": 1, "adult": 2, "middle_aged": 2, "middle-aged": 2, "middle aged": 2,
             "senior": 3, "old": 3, "elderly": 3}
-CHILD_WORDS = {"child", "childlike", "kid", "boy", "girl", "boyish", "girlish", "cartoon", "animated", "youthful", "playful"}
+CHILD_WORDS = {"child", "childlike", "kid", "boy", "girl", "boyish", "girlish", "cartoon", "animated", "youthful", "playful", "cute",
+               "quirky", "bubbly", "teen", "young", "youth"}
+# words that describe a grown-up, serious voice: wrong for a child or a young speaker
+MATURE_WORDS = {"mature", "wise", "deep", "authoritative", "resonant", "husky", "gravelly", "broadcaster", "reassuring", "educator",
+                "knowledgeable", "professional", "velvety", "formal", "commanding", "narrator", "documentary"}
 TONE_GROUPS = [
     {"warm", "welcoming", "friendly", "kind", "gentle", "soft", "caring", "pleasant"},
-    {"energetic", "excited", "upbeat", "lively", "cheerful", "enthusiastic", "playful", "bright", "happy"},
+    {"energetic", "excited", "upbeat", "lively", "cheerful", "enthusiastic", "enthusiast", "playful", "bright", "happy", "joyful", "quirky", "fun"},
     {"calm", "soothing", "relaxed", "peaceful", "steady", "smooth"},
     {"serious", "authoritative", "firm", "deep", "confident", "strong", "commanding", "formal"},
     CHILD_WORDS,
@@ -61,19 +65,24 @@ def score(v: Voice, *, gender: str, age: str, tone: str, lang: str, taken: set[s
             if text_words & CHILD_WORDS:
                 pts += 30
                 why.append("sounds childlike")
+            if text_words & MATURE_WORDS:
+                pts -= 30
+                why.append("sounds too grown-up")
             if have is not None:
                 pts -= 12 * abs(have - 1)
         elif have is not None:
             d = abs(want - have)
             pts += 20 - 12 * d
             why.append("matching age" if d == 0 else "close in age" if d == 1 else "different age")
+            if want == 1 and text_words & MATURE_WORDS:
+                pts -= 15
     langs = [x.lower() for x in (v.languages or [])]
     if langs:
         if lang in langs:
             pts += 25
             why.append(f"speaks {lang}")
         else:
-            pts -= 10
+            pts -= 5  # the label lists verified languages only; multilingual models speak more
     if lang in INDIAN_LANGS and "indian" in (v.accent or "").lower():
         pts += 15
         why.append("Indian accent")
@@ -83,7 +92,7 @@ def score(v: Voice, *, gender: str, age: str, tone: str, lang: str, taken: set[s
         pts += 10 * min(len(hits), 3)
         why.append("tone fits (" + ", ".join(sorted((tw & hits[0]) | (text_words & hits[0]))[:3]) + ")")
     if v.id in taken:
-        pts -= 60
+        pts -= 80
         why.append("already used by another speaker")
     if v.source == "clone":
         pts -= 20

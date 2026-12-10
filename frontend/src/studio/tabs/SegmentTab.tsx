@@ -10,6 +10,8 @@ import { useStudio } from '../store'
 import { useEngine } from '../ctx'
 import { Section, WordDiff, num, useAiOnly, useMyVoices, usePrimary } from '../bits'
 
+const OWN = '__own__' // clears the line's own voice, so the speaker's voice is used
+
 function Bulk() {
   const ctl = useStudio()
   const sel = useSel(ctl.store, (s) => s.selected)
@@ -48,8 +50,14 @@ function Bulk() {
         </select>
       </Field>
       <Field label="Apply a voice to all selected lines" htmlFor="bulk-voice">
-        <select id="bulk-voice" className="kt-select" defaultValue="" onChange={(e) => e.target.value && bulk('voice', e.target.value)}>
+        <select
+          id="bulk-voice"
+          className="kt-select"
+          defaultValue=""
+          onChange={(e) => e.target.value && bulk('voice', e.target.value === OWN ? null : e.target.value)}
+        >
           <option value="">Choose a voice</option>
+          <option value={OWN}>Speaker's own voice</option>
           {voices.map((v) => (
             <option key={v.id} value={v.id}>
               {v.name} ({v.source})
