@@ -140,6 +140,9 @@ body {
   resize: vertical;
   min-height: 70px;
 }
+.kt-input.pl-8 { padding-left: 2rem; }  /* unlayered .kt-input would otherwise beat Tailwind's padding utilities */
+.kt-input.pl-9 { padding-left: 2.25rem; }
+
 .kt-input:focus,
 .kt-select:focus,
 .kt-textarea:focus {

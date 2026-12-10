@@ -241,7 +241,7 @@ def clone_speaker(sid: str, body: dict, a: Access = Depends(get_access), db: Ses
     consent = db.get(CloneConsent, body.get("consent_id")) if body.get("consent_id") else None
     if not consent or consent.revoked:
         raise ApiError(403, "Record the actor's consent (name, scope and signed document) before cloning a voice.", "consent_required")
-    if not get_settings().workspace_consent:
+    if registry.uses_external_services() and not get_settings().workspace_consent:
         raise ApiError(403, "Your workspace has not agreed to send voice data to outside services.", "no_consent")
     if db.query(Voice).filter_by(project_id=a.project.id, source="clone").count() >= get_settings().max_clones_per_project:
         raise ApiError(409, "This project has reached its voice clone limit.", "clone_limit")
@@ -305,7 +305,7 @@ async def clone_from_upload(name: str = Form(...), consent_id: str = Form(...), 
     consent = db.get(CloneConsent, consent_id)
     if not consent or consent.revoked:
         raise ApiError(403, "Record the speaker's consent before cloning a voice.", "consent_required")
-    if not get_settings().workspace_consent:
+    if registry.uses_external_services() and not get_settings().workspace_consent:
         raise ApiError(403, "Your workspace has not agreed to send voice data to outside services.", "no_consent")
     v = Voice(provider=registry.configured_name("voices"), provider_voice_id="pending", name=name[:120], languages=[language], source="clone",
               owner_id=user.id, consent_id=consent.id, shared=False, caps={"supports_tags": True, "supports_rate": True})

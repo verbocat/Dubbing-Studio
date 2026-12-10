@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import page_out, paginate, rate_limit
 from app.audio import ff
 from app.auth.provider import Access, CurrentUser, current_user, get_access
+from app.connectors import registry
 from app.core.config import get_settings
 from app.core.errors import ApiError, forbidden
 from app.core.ids import random_name
@@ -95,7 +96,7 @@ def create_project(body: ProjectIn, user: CurrentUser = Depends(current_user), d
         raise forbidden("Only a coordinator can create projects.")
     if body.mode not in MODES:
         raise ApiError(400, "Mode must be ai_only, ai_plus_linguist or full_linguist.", "bad_mode")
-    if not get_settings().workspace_consent:
+    if registry.uses_external_services() and not get_settings().workspace_consent:
         raise ApiError(403, "Your workspace has not agreed to send media to outside services. Ask an administrator to enable it.", "no_consent")
     p = Project(name=body.name.strip(), owner_id=user.id, mode=body.mode, source_lang=body.source_lang, dub_lang=body.dub_lang,
                 subtitle_langs=[l for l in body.subtitle_langs if l != body.dub_lang], glossary=body.glossary,

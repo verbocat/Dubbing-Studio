@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
-import { AlertCircle, CheckCircle2, Circle, Loader2, RotateCcw, XCircle } from 'lucide-react'
+import { AlertCircle, CheckCircle2, ChevronDown, Circle, Loader2, RotateCcw, XCircle } from 'lucide-react'
 import { api } from '../lib/api'
 import { useFetch } from '../lib/hooks'
 import { useProjectEvents } from '../lib/events'
@@ -17,6 +17,7 @@ export default function Processing() {
   const { data, error, reload, setData } = useFetch<StepsResponse>(`/projects/${id}/steps`)
   const [now, setNow] = useState(Date.now())
   const started = useRef<number | null>(null)
+  const [showDetails, setShowDetails] = useState(false)
 
   // live updates: patch the step in place for progress frames, refetch on structural events
   const refetch = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -55,12 +56,13 @@ export default function Processing() {
   const steps = data?.steps ?? []
   const state = data?.state ?? project?.state
   const running = data?.job?.status === 'running' || data?.job?.status === 'queued'
-  const doneN = steps.filter((s) => s.status === 'done').length
+  const doneN = steps.filter((s) => s.status === 'done' || s.status === 'skipped').length
   const cur = steps.find((s) => s.status === 'running')
   const frac = steps.length ? (doneN + (cur?.progress ?? 0)) / steps.length : 0
   if (running && started.current === null) started.current = Date.now()
   const eta = started.current && frac > 0.05 && frac < 1 ? Math.round(((now - started.current) / 1000) * ((1 - frac) / frac)) : null
   const failed = steps.find((s) => s.status === 'failed' || s.status === 'error')
+  const detailsOpen = showDetails || !!failed // a failure always shows where it happened
 
   const cancel = async () => {
     if (!data?.job || !(await confirm({ title: 'Cancel processing?', body: 'Work already finished is kept. You can start again from any step.', confirmLabel: 'Cancel job', danger: true }))) return
@@ -135,6 +137,9 @@ export default function Processing() {
               <RotateCcw size={14} /> {state === 'created' ? 'Start' : 'Run from the beginning'}
             </Button>
           )}
+          <Button variant="ghost" aria-expanded={detailsOpen} aria-controls="pipeline-steps" onClick={() => setShowDetails((v) => !v)}>
+            Details <ChevronDown size={14} className={detailsOpen ? 'rotate-180 transition-transform' : 'transition-transform'} aria-hidden />
+          </Button>
           <Link to="/" className="kt-btn ghost no-underline">
             Back to projects
           </Link>
@@ -150,12 +155,14 @@ export default function Processing() {
         </div>
       )}
 
-      <ol className="m-0 list-none p-0" aria-label="Pipeline steps">
+      <ol id="pipeline-steps" hidden={!detailsOpen} className="m-0 list-none p-0" aria-label="Pipeline steps">
         {steps.map((s) => (
           <li key={s.step} className="flex items-start gap-3 border-b border-s3 py-2.5" aria-current={s.status === 'running' ? 'step' : undefined}>
             <span className="mt-0.5">
               {s.status === 'done' ? (
                 <CheckCircle2 size={18} className="text-success" aria-label="done" />
+              ) : s.status === 'skipped' ? (
+                <CheckCircle2 size={18} className="text-success opacity-60" aria-label="done earlier" />
               ) : s.status === 'running' ? (
                 <Loader2 size={18} className="animate-spin text-accent-soft" aria-label="running" />
               ) : s.status === 'failed' || s.status === 'error' ? (
@@ -166,7 +173,7 @@ export default function Processing() {
             </span>
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
-                <span className={s.status === 'pending' ? 'text-muted' : 'font-medium'}>
+                <span className={s.status === 'pending' ? 'text-muted' : s.status === 'skipped' ? 'text-muted' : 'font-medium'}>
                   {s.index}. {s.label}
                 </span>
                 {s.status === 'running' && <span className="mono text-xs text-muted">{Math.round(s.progress * 100)}%</span>}

@@ -47,7 +47,7 @@ export default function Dashboard() {
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <h1 className="m-0 mr-auto font-display text-2xl font-semibold">Projects</h1>
         <div className="relative w-full sm:w-64">
-          <Search size={15} className="absolute left-3 top-2.5 text-faint" aria-hidden />
+          <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-faint" aria-hidden />
           <input className="kt-input pl-9" placeholder="Search projects" aria-label="Search projects" value={q} onChange={(e) => (setQ(e.target.value), setPage(1))} />
         </div>
         <select className="kt-select !w-auto" aria-label="Filter by state" value={state} onChange={(e) => (setState(e.target.value), setPage(1))}>

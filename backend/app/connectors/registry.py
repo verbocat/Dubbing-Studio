@@ -10,7 +10,8 @@ _CLASSES = {
                    "local_inworld": "app.connectors.real.separation:LocalInworld", "remote_http": "app.connectors.real.separation:RemoteHttpSeparation"},
     "transcription": {"fake": "app.connectors.fakes:FakeTranscription", "elevenlabs_scribe": "app.connectors.real.elevenlabs:ElevenLabsScribe",
                       "google_stt": "app.connectors.real.google:GoogleSTT"},
-    "translation": {"fake": "app.connectors.fakes:FakeTranslation", "google_translate": "app.connectors.real.google:GoogleTranslate"},
+    "translation": {"fake": "app.connectors.fakes:FakeTranslation", "google_translate": "app.connectors.real.google:GoogleTranslate",
+                    "centroid": "app.connectors.real.centroid:CentroidTranslation"},
     "llm": {"fake": "app.connectors.fakes:FakeLLM", "gemini": "app.connectors.real.google:Gemini"},
     "tts": {"fake": "app.connectors.fakes:FakeTTS", "elevenlabs_tts": "app.connectors.real.elevenlabs:ElevenLabsTTS",
             "google_tts": "app.connectors.real.google:GoogleTTS"},
@@ -82,3 +83,8 @@ def health_all() -> list[dict]:
             h = {"ok": False, "detail": str(e)[:120]}
         out.append({"kind": kind, "name": name, **h})
     return out
+
+
+def uses_external_services() -> bool:
+    """True when any configured connector sends data outside this machine (i.e. is not a fake)."""
+    return any(configured_name(k) != "fake" for k in _CLASSES)

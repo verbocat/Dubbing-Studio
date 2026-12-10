@@ -82,6 +82,10 @@ class CueIn(BaseModel):
     max_chars: int = 0
     context_before: list[str] = []
     context_after: list[str] = []
+    start_ms: int = 0  # optional timing and speaker, used by providers that translate for dubbing (e.g. Centroid)
+    end_ms: int = 0
+    speaker: str = ""
+    speaker_gender: str = ""
 
 
 class Delivery(BaseModel):

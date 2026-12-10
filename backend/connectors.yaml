@@ -11,7 +11,7 @@ transcription:
     elevenlabs_scribe: {model: scribe_v2}
     google_stt: {model: chirp_2, location: global}
 translation:
-  use: fake            # google_translate | fake
+  use: fake            # centroid (planned default) | google_translate | fake
 llm:
   use: fake            # gemini | fake
   options:

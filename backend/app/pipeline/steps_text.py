@@ -46,7 +46,10 @@ def run_translate(db: Session, c: Ctx) -> dict:
         cues = []
         for s in chunk:
             k = segs.index(s)
+            sp = spk.get(s.speaker_id)
             cues.append(CueIn(id=s.id, text=s.text, max_chars=timing.budget_chars(s.dur_ms, L.cps),
+                              start_ms=s.start_ms, end_ms=s.end_ms, speaker=(sp.name or sp.label) if sp else "",
+                              speaker_gender=(sp.gender if sp else "") or "",
                               context_before=[x.text for x in segs[max(0, k - 2):k]], context_after=[x.text for x in segs[k + 1:k + 3]]))
         out = run_connector(tr, "translate", lambda: tr.translate(cues, p.source_lang, p.dub_lang, p.glossary or []),
                             cache_key=content_hash(c.chain, tr.name, [x.model_dump() for x in cues], p.dub_lang),
