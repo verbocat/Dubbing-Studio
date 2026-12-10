@@ -1,6 +1,7 @@
 """Settings from environment variables (names only in .env.example)."""
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -12,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=ROOT / ".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=ROOT / ".env", extra="ignore", env_ignore_empty=True)
 
     database_url: str = ""  # blank = SQLite file inside data_dir
     data_dir: Path = ROOT / "data"
@@ -50,8 +51,21 @@ class Settings(BaseSettings):
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
 
+def _load_env_file(path: Path) -> None:
+    """Put non-empty values from backend/.env into the process environment so connectors can read their keys
+    (ELEVENLABS_API_KEY, CENTROID_API_KEY, ...). Real environment variables win; blank lines are ignored."""
+    if not path.is_file():
+        return
+    from dotenv import dotenv_values
+
+    for k, v in dotenv_values(path).items():
+        if v and k not in os.environ:
+            os.environ[k] = v
+
+
 @lru_cache
 def get_settings() -> Settings:
+    _load_env_file(ROOT / ".env")
     s = Settings()
     s.data_dir.mkdir(parents=True, exist_ok=True)
     if not s.database_url:
