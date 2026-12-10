@@ -230,3 +230,22 @@ def test_auto_voices_can_listen_again_first(client, tmp_path):  # noqa: F811
     assert items and all(i["voice"] and i["reasons"] for i in items)
     sp = client.get(f"/api/dub/v2/projects/{pid}/speakers").json()["items"][0]
     assert sp["gender"] and sp["voice_match"]["auto"] is True
+
+
+def test_sound_line_switches_to_the_original_sound_when_its_text_is_cleared(client, tmp_path):  # noqa: F811
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    sid = _add_sound(pid, "[laughs]", speaker=True)
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={"from_step": "voice", "force": True})
+    drain()
+    assert _audio_of(sid)[0] == "tts"
+    rev = client.get(f"/api/dub/v2/projects/{pid}/segments/{sid}").json()["revision"]
+    assert client.patch(f"/api/dub/v2/projects/{pid}/segments/{sid}", json={"translation": "", "revision": rev}).status_code == 200
+    assert _audio_of(sid) is None  # the voice clip is detached
+    assert client.post(f"/api/dub/v2/projects/{pid}/segments/{sid}/regenerate").status_code == 200
+    drain()
+    got = _audio_of(sid)
+    assert got and got[0] == "original"

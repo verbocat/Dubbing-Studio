@@ -117,6 +117,8 @@ def apply_edit(db: Session, a: Access, s: Segment, body: dict, reason: str = "")
         if t != s.translation:
             s.translation = t
             ch.add("translation")
+            if s.kind == "effort_non_speech" and not t.strip():
+                s.active_audio_id, s.audio_stale = None, False  # no text: this sound keeps the ORIGINAL audio (made on Regenerate)
     if "text" in body:
         if not a.can_edit_all:
             raise forbidden("Only a coordinator can change the source text.")
@@ -499,7 +501,7 @@ def _regen(db: Session, a: Access, ids: list[str]) -> str:
 def regenerate(sid: str, a: Access = Depends(get_access), db: Session = Depends(get_db)):
     s = load_seg(db, a, sid)
     can_write(a, s)
-    if not s.translation.strip():
+    if not s.translation.strip() and s.kind != "effort_non_speech":
         raise ApiError(422, "Write the translation before generating a voice.", "empty_translation")
     return {"job_id": _regen(db, a, [s.id])}
 
