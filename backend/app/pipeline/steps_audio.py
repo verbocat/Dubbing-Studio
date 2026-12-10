@@ -72,7 +72,10 @@ def run_voice(db: Session, c: Ctx, draft: bool = False) -> dict:
             continue
         v = tsvc.voice_for(db, s, spks.get(s.speaker_id))
         if not v:
-            s.status, s.status_reason = "needs_review", "no voice assigned"
+            s.status, s.status_reason = "needs_review", "no voice assigned. Pick one in Speakers."
+            continue
+        if not vsvc.usable(v):
+            s.status, s.status_reason = "needs_review", f"voice '{v.name}' belongs to another service ({v.provider}). Pick a voice in Speakers."
             continue
         todo.append((s, v))
     generated = failed = 0

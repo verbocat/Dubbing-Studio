@@ -105,8 +105,8 @@ def check_segments(db: Session, project, segs: list[Segment], stage: str, opts: 
         words = set(re.findall(r"\w+", tr.lower()))
         if words & PROFANITY.get(dub, set()):
             out.append(Issue("coverage", "profanity", "info", "Possible profanity or offensive wording.", "Review wording.", s.id, s.start_ms))
-        if not s.audio_stale and s.active_audio_id is None and s.status in ("approved", "audio_rendered"):
-            out.append(Issue("speech", "no_audio", "blocker", "This approved line has no generated audio.", "Regenerate the voice.", s.id, s.start_ms))
+        if s.active_audio_id is None and s.status in ("approved", "audio_rendered", "needs_review"):
+            out.append(Issue("speech", "no_audio", "blocker", "This line has no generated audio.", s.status_reason or "Regenerate the voice.", s.id, s.start_ms))
         # timing
         fit = s.fit or {}
         measured = fit.get("measured_ms") or 0

@@ -111,15 +111,15 @@ export default function Player() {
   )
 
   return (
-    <section className="flex min-h-0 min-w-0 flex-col bg-s0" aria-label="Video player">
-      <div className="relative grid min-h-0 flex-1 place-items-center bg-black">
+    <section className="flex min-h-0 min-w-0 flex-col overflow-hidden bg-s0" aria-label="Video player">
+      <div className="relative grid min-h-0 flex-1 place-items-center overflow-hidden bg-black">
         {src ? (
           <video
             ref={video}
             src={src}
             playsInline
             preload="auto"
-            className={hasVideo ? 'max-h-full max-w-full' : 'hidden'}
+            className={hasVideo ? 'absolute inset-0 h-full w-full object-contain' : 'hidden'}
             onClick={() => engine.toggle()}
             onLoadedMetadata={() => engine.applyMonitor()}
             onError={() => api.get<MediaUrls>(`/projects/${ctl.pid}/media`, { quiet: true }).then(setUrls).catch(() => {})}
@@ -131,7 +131,7 @@ export default function Player() {
         {!hasVideo && src && <div className="p-6 text-center text-muted">This project is audio only. Use the timeline to review.</div>}
         {showSubs && <Subtitle cues={cues} />}
       </div>
-      <div className="flex flex-wrap items-center gap-1.5 border-t border-s4 bg-s1 p-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-s4 bg-s1 p-2">
         <Button icon size="sm" aria-label="Go to start" action="transport.go_start" onClick={() => engine.seek(0)}>
           <SkipBack size={14} />
         </Button>

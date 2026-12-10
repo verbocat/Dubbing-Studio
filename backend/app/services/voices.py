@@ -31,8 +31,19 @@ def sync_catalog(db: Session, language: str = "", filters: dict | None = None, p
     return [upsert(db, vi) for vi in infos]
 
 
+def active_provider() -> str:
+    """Provider name of the configured voices service: 'fake', 'elevenlabs', 'google'."""
+    return registry.configured_name("voices").split("_")[0]
+
+
+def usable(v: Voice) -> bool:
+    """A voice only works with the service that owns it (clones count as that service's voices too)."""
+    return v.provider == active_provider()
+
+
 def suggest(db: Session, gender: str, lang: str, used: set[str]) -> Voice | None:
-    q = [v for v in db.query(Voice).filter(Voice.in_account.is_(True)).all() if not lang or lang in (v.languages or [lang])]
+    q = [v for v in db.query(Voice).filter(Voice.in_account.is_(True)).all()
+         if usable(v) and (not lang or lang in (v.languages or [lang]))]
     pri = lambda v: (v.gender != gender if gender else 0, v.id in used, v.source == "clone")  # noqa: E731
     return sorted(q, key=pri)[0] if q else None
 

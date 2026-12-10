@@ -331,7 +331,7 @@ export default function Studio() {
               />
             </div>
           )}
-          <div className={narrow ? 'min-h-0 flex-1' : 'grid min-h-0 flex-1 grid-cols-[minmax(300px,380px)_minmax(0,1fr)_minmax(320px,400px)]'}>
+          <div className={narrow ? 'min-h-0 flex-1' : 'grid min-h-0 flex-1 grid-cols-[minmax(300px,380px)_minmax(0,1fr)_minmax(320px,400px)] grid-rows-[minmax(0,1fr)]'}>
             {(!narrow || pane === 'list') && <SegmentList />}
             {(!narrow || pane === 'player') && <Player />}
             {(!narrow || pane === 'inspector') && <Inspector />}
