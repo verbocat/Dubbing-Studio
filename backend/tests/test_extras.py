@@ -115,3 +115,23 @@ def test_elevenlabs_sound_line_keeps_its_tag():
         raise AssertionError("expected a clear error")
     except PermanentError as e:
         assert "cannot perform" in str(e)
+
+
+def test_a_voice_failure_is_cleared_once_the_voice_works(client, tmp_path):  # noqa: F811
+    from app.db.base import session_scope
+    from app.models import Segment
+
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    sid = _add_sound(pid, "[laughs]", speaker=True)
+    with session_scope() as s:
+        seg = s.get(Segment, sid)
+        seg.status, seg.status_reason = "needs_review", "voice generation failed: ElevenLabs rejected the request (400)"
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={"from_step": "voice", "force": True})
+    drain()
+    with session_scope() as s:
+        seg = s.get(Segment, sid)
+        assert seg.status == "audio_rendered" and not seg.status_reason

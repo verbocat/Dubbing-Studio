@@ -133,6 +133,8 @@ def run_voice(db: Session, c: Ctx, draft: bool = False) -> dict:
         s.active_audio_id, s.audio_stale = a.id, False
         s.fit = {**(s.fit or {}), "measured_ms": a.duration_ms, "final_ms": a.duration_ms, "rate": res.applied_rate, "tempo": 1.0, "force_tts": False}
         tsvc.calibrate(v, s.translation, a.duration_ms)
+        if s.status == "needs_review" and (s.status_reason or "").startswith(("voice generation failed", "no voice assigned", "voice '")):
+            s.status, s.status_reason = "approved", ""  # the problem that blocked this line is gone
         if s.status == "approved":
             transition(s, "audio_rendered", "system")
         generated += 1
