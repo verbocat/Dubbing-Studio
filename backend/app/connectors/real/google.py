@@ -179,32 +179,45 @@ class Gemini(LLMConnector):
         m = re.search(r"[\[{].*[\]}]", txt, re.S)
         return json.loads(m.group(0) if m else txt)
 
+    def _obj(self, prompt: str, audio_path: str | None = None) -> dict:
+        """Like _json but always a dict: models sometimes wrap the answer in a list or add nothing usable."""
+        d = self._json(prompt, audio_path)
+        if isinstance(d, list):
+            d = next((x for x in d if isinstance(x, dict)), {})
+        return d if isinstance(d, dict) else {}
+
     def shorten(self, text, target_chars, language, mode="shorten", tone="", context=None, glossary=None, n=1):
         p = (f"{mode} this {language} dubbing line to about {target_chars} characters keeping meaning, tone ({tone}) and any "
              f"names/numbers. Neighbouring lines: {context}. Glossary: {glossary}. Line: {text!r}. "
              f'Return JSON {{"options": [{n} strings]}}.')
-        return [strip_tags(str(o)) for o in self._json(p).get("options", [])][:n] or [text]
+        return [strip_tags(str(o)) for o in self._obj(p).get("options", [])][:n] or [text]
 
     def analyze_delivery(self, audio_path, text, translation, context, profile) -> Delivery:
         p = (f"Analyse the delivery of this line from the audio. Source: {text!r}. Translation: {translation!r}. Context: {context}. "
              f"Speaker: {profile}. Return JSON with emotion, intensity(0-3), pace(slow|normal|fast), volume(whisper|normal|shout), "
              "notes, tags(list of short lowercase provider tags such as laughs, sighs), confidence(0-1).")
-        d = self._json(p, audio_path)
+        d = self._obj(p, audio_path)
         d["source"] = "ai"
-        return Delivery(**{k: v for k, v in d.items() if k in Delivery.model_fields})
+        try:
+            return Delivery(**{k: v for k, v in d.items() if k in Delivery.model_fields})
+        except ValueError:  # odd values (e.g. intensity "high"): keep a neutral, low-confidence suggestion
+            return Delivery(confidence=0.0, notes="AI delivery suggestion could not be read", source="ai")
 
     def back_translate(self, source, translation, src, dst) -> BackTranslation:
         p = (f"Back-translate {translation!r} from {dst} to {src}, compare with the original {source!r}. Return JSON "
              '{"back_text": str, "fidelity": 0-1, "issues": [str]}.')
-        return BackTranslation(**self._json(p))
+        return BackTranslation(**self._obj(p))
 
     def speaker_profile(self, audio_path, sample_text) -> SpeakerProfile:
-        d = self._json('Describe the speaker. Return JSON {"gender": "male|female", "age": "child|young|adult|senior", "tone": str}. '
+        d = self._obj('Describe the speaker. Return JSON {"gender": "male|female", "age": "child|young|adult|senior", "tone": str}. '
                        f"Sample: {sample_text!r}", audio_path)
-        return SpeakerProfile(**{k: v for k, v in d.items() if k in SpeakerProfile.model_fields})
+        try:
+            return SpeakerProfile(**{k: v for k, v in d.items() if k in SpeakerProfile.model_fields})
+        except ValueError:
+            return SpeakerProfile()
 
     def transcribe_overlap(self, audio_path, speakers):
-        return {k: str(v) for k, v in self._json(f"Two or more people talk at once. Transcribe each of {speakers} separately. "
+        return {k: str(v) for k, v in self._obj(f"Two or more people talk at once. Transcribe each of {speakers} separately. "
                                                  "Return JSON object speaker->text.", audio_path).items()}
 
 

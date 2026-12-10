@@ -78,7 +78,7 @@ def _set_step(job_id: str, project_id: str, step: str, status: str, msg: str = "
 def friendly(e: Exception) -> str:
     if isinstance(e, (ApiError, PermanentError, FFError)):
         return str(e)
-    return "Something went wrong while processing. The step can be re-run; details are in the server log."
+    return f"Something went wrong while processing ({type(e).__name__}). The step can be re-run; details are in the server log."
 
 
 def run_job(job_id: str) -> str:

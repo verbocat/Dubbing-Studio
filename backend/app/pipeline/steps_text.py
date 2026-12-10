@@ -1,11 +1,20 @@
 """Steps 7-9: translate (+7b delivery), timing fit (text stage), review gate."""
 from __future__ import annotations
 
+import logging
+
 from sqlalchemy.orm import Session
 
 from app.audio import ff
 from app.connectors import registry
-from app.connectors.base import CueIn, SpeakerProfile, content_hash, run_connector
+from app.connectors.base import (
+    CueIn,
+    PermanentError,
+    SpeakerProfile,
+    TransientError,
+    content_hash,
+    run_connector,
+)
 from app.core.text import strip_tags
 from app.models import Project, Segment, Speaker, Voice
 from app.pipeline import timing
@@ -16,6 +25,8 @@ from app.services import tts as tsvc
 from app.services.languages import get_language
 from app.services.status import transition
 from app.storage.local import get_storage
+
+log = logging.getLogger("pipeline")
 
 BATCH = 40
 
@@ -89,10 +100,14 @@ def run_translate(db: Session, c: Ctx) -> dict:
             ff.ffmpeg(["-i", str(st.path(work(p.id, "sep/vocals.wav"))), "-ss", f"{s.start_ms / 1000:.3f}", "-t", f"{s.dur_ms / 1000:.3f}", audio])
         ctx_lines = [x.text for x in segs[max(0, k - 2):k + 3] if x.id != s.id]
         prof = SpeakerProfile(gender=sp.gender, age=sp.age, tone=sp.notes) if sp else None
-        d = run_connector(llm, "analyze_delivery", lambda: llm.analyze_delivery(audio, s.text, s.translation, ctx_lines, prof),
-                          cache_key=content_hash(c.chain, llm.name, s.text, s.translation),
-                          units=1, project_id=p.id, job_id=c.job_id,
-                          encode=lambda r: r.model_dump_json().encode(), decode=lambda b: __import__("app.connectors.base", fromlist=["Delivery"]).Delivery.model_validate_json(b))
+        try:
+            d = run_connector(llm, "analyze_delivery", lambda: llm.analyze_delivery(audio, s.text, s.translation, ctx_lines, prof),
+                              cache_key=content_hash(c.chain, llm.name, s.text, s.translation),
+                              units=1, project_id=p.id, job_id=c.job_id,
+                              encode=lambda r: r.model_dump_json().encode(), decode=lambda b: __import__("app.connectors.base", fromlist=["Delivery"]).Delivery.model_validate_json(b))
+        except (PermanentError, TransientError) as exc:  # a delivery suggestion must never stop the dub
+            log.warning("delivery analysis skipped for line %s: %s", s.id, exc)
+            continue
         s.delivery = dsvc.clean(d.model_dump(), "ai")
         if k % 5 == 0:
             c.progress(0.5 + 0.5 * k / max(len(segs), 1), "Analysing delivery")
