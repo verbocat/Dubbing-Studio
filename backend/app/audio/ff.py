@@ -109,6 +109,16 @@ def read_wav(path: str | Path, sr: int = SR, mono: bool = False) -> np.ndarray:
     return data
 
 
+def read_slice(path: str | Path, start_ms: int, end_ms: int, sr: int = SR) -> np.ndarray:
+    """Just the part of a long file between two times, mono float32 (n, 1) at `sr`: never loads the whole file."""
+    with sf.SoundFile(str(path)) as f:
+        rate = f.samplerate
+        f.seek(max(0, min(f.frames, int(start_ms * rate / 1000))))
+        data = f.read(max(0, int((end_ms - start_ms) * rate / 1000)), dtype="float32", always_2d=True)
+    data = data.mean(axis=1, keepdims=True)
+    return soxr.resample(data, rate, sr, quality="HQ") if rate != sr else data
+
+
 def write_wav(path: str | Path, data: np.ndarray, sr: int = SR, subtype: str = "PCM_16") -> None:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     tmp = str(path) + ".part.wav"

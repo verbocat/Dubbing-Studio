@@ -9,6 +9,12 @@ export function usePrimary(): Segment | null {
   return useSel(ctl.store, (s) => (s.primary ? (s.segments.find((x) => x.id === s.primary) ?? null) : null))
 }
 
+/** AI only: the pipeline never waits for a person, so approval controls are hidden. */
+export function useAiOnly(): boolean {
+  const ctl = useStudio()
+  return useSel(ctl.store, (s) => s.project?.mode === 'ai_only')
+}
+
 export function Section({ title, children, aside }: { title: string; children: ReactNode; aside?: ReactNode }) {
   return (
     <section className="border-b border-s3 px-3 py-3">

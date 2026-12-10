@@ -155,6 +155,8 @@ class ElevenLabsVoices(VoiceProvider):
             provider="elevenlabs", provider_voice_id=v.get("voice_id", ""), name=v.get("name", ""),
             languages=[x for x in langs if x], gender=lab.get("gender", v.get("gender", "")),
             age=lab.get("age", v.get("age", "")), accent=lab.get("accent", v.get("accent", "")),
+            style=" ".join(str(x) for x in (lab.get("descriptive", v.get("descriptive", "")), lab.get("use_case", v.get("use_case", "")),
+                                            lab.get("description", ""), v.get("description", "")) if x)[:300],
             preview_url=v.get("preview_url", ""), licence=("library voice: check licence" if shared else "account voice"),
             caps=VoiceCaps(supports_tags=True, supports_rate=True), needs_add_to_account=shared)
 

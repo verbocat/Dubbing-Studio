@@ -198,6 +198,8 @@ def apply_edit(db: Session, a: Access, s: Segment, body: dict, reason: str = "")
         s.status, s.status_reason = "in_review", ""
     if s.status == "draft" and s.translation:
         s.status = "translated"
+    if p.mode == "ai_only" and s.translation.strip() and s.status in ("in_review", "changes_requested", "needs_review", "translated"):
+        s.status, s.status_reason, s.approved_revision = "approved", "", s.revision  # AI only: there is no review step
     s.fit = {**(s.fit or {}), "shortens": 0}
     return ch
 
@@ -486,7 +488,10 @@ def _regen(db: Session, a: Access, ids: list[str]) -> str:
         if s:
             s.audio_stale = True
             s.fit = {**(s.fit or {}), "force_tts": True}
-    j = get_queue().enqueue(db, a.project.id, {"segment_ids": ids, "only_steps": ["voice", "fit_audio", "mix"], "draft": True}, a.user.id, kind="regen")
+    steps = ["voice", "fit_audio", "mix"]
+    if a.project.mode == "ai_only" and a.project.state in ("exported", "qc_blocked"):
+        steps += ["qc_export", "download"]  # AI only has no sign-off: the finished files follow the edit by themselves
+    j = get_queue().enqueue(db, a.project.id, {"segment_ids": ids, "only_steps": steps, "draft": True}, a.user.id, kind="regen")
     return j.id
 
 

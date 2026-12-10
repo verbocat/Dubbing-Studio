@@ -127,6 +127,7 @@ class VoiceInfo(BaseModel):
     gender: str = ""
     age: str = ""
     accent: str = ""
+    style: str = ""  # free words the service gives a voice: "warm, calm, narration"
     preview_url: str = ""
     licence: str = ""
     caps: VoiceCaps = VoiceCaps()

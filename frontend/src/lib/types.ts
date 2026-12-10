@@ -119,6 +119,7 @@ export interface Speaker {
   voice: { id: string; name: string; provider: string; source: string } | null
   voice_locked: boolean
   settings: Record<string, any>
+  voice_match?: { auto: boolean; score: number; reasons: string[]; voice: string } | null
   consent: boolean | null
 }
 export interface Track {

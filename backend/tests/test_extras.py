@@ -135,3 +135,98 @@ def test_a_voice_failure_is_cleared_once_the_voice_works(client, tmp_path):  # n
     with session_scope() as s:
         seg = s.get(Segment, sid)
         assert seg.status == "audio_rendered" and not seg.status_reason
+
+
+def test_ai_only_edit_needs_no_approval_and_regenerates(client, tmp_path):  # noqa: F811
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    seg = client.get(f"/api/dub/v2/projects/{pid}/segments").json()["items"][0]
+    r = client.patch(f"/api/dub/v2/projects/{pid}/segments/{seg['id']}", json={"translation": "नमस्ते दोस्तों, स्वागत है", "revision": seg["revision"]})
+    assert r.status_code == 200 and r.json()["status"] == "approved", r.text  # not "in review"
+    jid = client.post(f"/api/dub/v2/projects/{pid}/segments/{seg['id']}/regenerate").json()["job_id"]
+    drain()
+    after = client.get(f"/api/dub/v2/projects/{pid}/segments/{seg['id']}").json()
+    assert after["status"] == "audio_rendered" and not after["audio_stale"], after
+    from app.db.base import session_scope
+    from app.models import JobStep
+
+    with session_scope() as s:
+        steps = {x.step: x.status for x in s.query(JobStep).filter_by(job_id=jid)}
+    assert steps["qc_export"] == "done" and steps["download"] == "done"  # files refreshed without a sign-off
+
+
+def _speaker_set(pid, specs):
+    """Replace the project's speakers with (gender, age, tone) specs, each owning a few lines."""
+    from app.db.base import session_scope
+    from app.models import Segment, Speaker
+
+    with session_scope() as s:
+        old = s.query(Speaker).filter_by(project_id=pid).all()
+        segs = s.query(Segment).filter_by(project_id=pid).all()
+        out = []
+        for i, (g, a, t) in enumerate(specs):
+            spk = old[i] if i < len(old) else Speaker(project_id=pid, label=f"speaker_{i}", name=f"Speaker {i + 1}")
+            spk.gender, spk.age, spk.notes, spk.voice_id, spk.voice_locked = g, a, t, None, False
+            s.add(spk)
+            s.flush()
+            out.append(spk.id)
+        for j, seg in enumerate(segs):
+            seg.speaker_id = out[j % len(out)]
+        return out
+
+
+def test_auto_voices_match_gender_age_tone_and_stay_distinct(client, tmp_path):  # noqa: F811
+    from app.db.base import session_scope
+    from app.models import Speaker, Voice
+
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    ids = _speaker_set(pid, [("female", "young", "cheerful energetic"), ("male", "young", "energetic playful"), ("male", "adult", "calm warm")])
+    r = client.post(f"/api/dub/v2/projects/{pid}/speakers/auto-voices", json={"dry_run": True}).json()
+    assert r["dry_run"] and len(r["items"]) == 3
+    r = client.post(f"/api/dub/v2/projects/{pid}/speakers/auto-voices", json={}).json()
+    with session_scope() as s:
+        names = {sp.id: s.get(Voice, sp.voice_id).name for sp in s.query(Speaker).filter(Speaker.id.in_(ids))}
+    assert names[ids[0]] == "Sara" and names[ids[1]] == "Rohan" and names[ids[2]] == "Aarav", names
+    assert len(set(names.values())) == 3  # three speakers, three different voices
+    assert all(i["reasons"] for i in r["items"])
+
+
+def test_auto_voices_keep_locked_and_never_share_a_voice(client, tmp_path):  # noqa: F811
+    from app.db.base import session_scope
+    from app.models import Speaker, Voice
+
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    ids = _speaker_set(pid, [("male", "adult", "calm"), ("male", "adult", "calm")])
+    with session_scope() as s:
+        v = s.query(Voice).filter_by(name="Aarav").first()
+        a = s.get(Speaker, ids[0])
+        a.voice_id, a.voice_locked = v.id, True
+    client.post(f"/api/dub/v2/projects/{pid}/speakers/auto-voices", json={})
+    with session_scope() as s:
+        va, vb = (s.get(Voice, s.get(Speaker, i).voice_id).name for i in ids)
+    assert va == "Aarav" and vb != "Aarav"
+
+
+def test_auto_voices_can_listen_again_first(client, tmp_path):  # noqa: F811
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    r = client.post(f"/api/dub/v2/projects/{pid}/speakers/auto-voices", json={"redetect": True, "reset_lines": True})
+    assert r.status_code == 200, r.text
+    items = r.json()["items"]
+    assert items and all(i["voice"] and i["reasons"] for i in items)
+    sp = client.get(f"/api/dub/v2/projects/{pid}/speakers").json()["items"][0]
+    assert sp["gender"] and sp["voice_match"]["auto"] is True

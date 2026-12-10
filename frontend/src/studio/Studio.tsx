@@ -254,11 +254,11 @@ export default function Studio() {
       },
       'dub.approve_next': async () => {
         const s = ctl.primarySeg
-        if (!s) return
+        if (!s || ctl.s.project?.mode === 'ai_only') return
         if (await ctl.approve(s.id)) walk(1, () => true)
       },
       'dub.request_changes': () => {
-        if (!ctl.s.primary) return
+        if (!ctl.s.primary || ctl.s.project?.mode === 'ai_only') return
         ctl.set({ tab: 'segment', focusReq: { what: 'request', n: Date.now() } })
       },
       'dub.prev_review': () => walk(-1, needsAttention),

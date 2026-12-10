@@ -8,7 +8,7 @@ import { ago, tc } from '../../lib/format'
 import { toast } from '../../state/ui'
 import { useStudio } from '../store'
 import { useEngine } from '../ctx'
-import { Section, WordDiff, num, useMyVoices, usePrimary } from '../bits'
+import { Section, WordDiff, num, useAiOnly, useMyVoices, usePrimary } from '../bits'
 
 function Bulk() {
   const ctl = useStudio()
@@ -16,6 +16,7 @@ function Bulk() {
   const tracks = useSel(ctl.store, (s) => s.tracks)
   const voices = useMyVoices()
   const ids = [...sel]
+  const aiOnly = useAiOnly()
   const bulk = async (action: string, value?: unknown) => {
     const r = await ctl.post<{ count: number }>('/segments/bulk', { ids, action, value: { value } })
     if (r) {
@@ -27,10 +28,12 @@ function Bulk() {
     <div className="p-3">
       <h3 className="mt-0">{ids.length} lines selected</h3>
       <div className="mb-3 flex flex-wrap gap-2">
-        <Button variant="primary" onClick={() => bulk('approve')}>
-          <Check size={14} /> Approve all
-        </Button>
-        <Button onClick={() => bulk('regenerate')}>
+        {!aiOnly && (
+          <Button variant="primary" onClick={() => bulk('approve')}>
+            <Check size={14} /> Approve all
+          </Button>
+        )}
+        <Button variant={aiOnly ? 'primary' : undefined} onClick={() => bulk('regenerate')}>
           <RefreshCw size={14} /> Regenerate voice
         </Button>
       </div>
@@ -219,6 +222,7 @@ function Comments({ seg }: { seg: Segment }) {
 }
 
 export default function SegmentTab() {
+  const aiOnly = useAiOnly()
   const ctl = useStudio()
   const engine = useEngine()
   const seg = usePrimary()
@@ -270,18 +274,21 @@ export default function SegmentTab() {
           <Button disabled={!seg.has_audio} onClick={() => void engine.previewSegment(seg.id)}>
             <Play size={14} /> Play line
           </Button>
-          <Button action="dub.save_regen" onClick={() => void ctl.regenerate([seg.id])}>
+          <Button variant={aiOnly ? 'primary' : undefined} action="dub.save_regen" onClick={() => void ctl.regenerate([seg.id])}>
             <RefreshCw size={14} /> Regenerate
           </Button>
-          <Button variant="primary" action="dub.approve_next" onClick={() => void ctl.approve(seg.id)}>
-            <Check size={14} /> Approve
-          </Button>
+          {!aiOnly && (
+            <Button variant="primary" action="dub.approve_next" onClick={() => void ctl.approve(seg.id)}>
+              <Check size={14} /> Approve
+            </Button>
+          )}
           <Button aria-label={seg.locked ? 'Unlock line' : 'Lock line'} action="dub.lock" onClick={() => void ctl.lockToggle(seg.id)}>
             {seg.locked ? <Lock size={14} /> : <LockOpen size={14} />}
           </Button>
         </div>
       </Section>
 
+      {!aiOnly && (
       <Section title="Request changes">
         <textarea ref={reqRef} className="kt-textarea" lang="hi" aria-label="What should change?" placeholder="What should change on this line?" value={req} onChange={(e) => setReq(e.target.value)} />
         <Button
@@ -296,6 +303,7 @@ export default function SegmentTab() {
           <MessageSquareWarning size={14} /> Send request
         </Button>
       </Section>
+      )}
 
       <Section title="Voice and mix">
         <Field label="Voice for this line" htmlFor="vo">

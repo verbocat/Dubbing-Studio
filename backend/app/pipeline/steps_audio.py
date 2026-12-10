@@ -40,7 +40,7 @@ def _eligible(p: Project, s: Segment, draft: bool) -> bool:
     if s.status in ("approved", "audio_rendered"):
         return True
     if p.mode == "ai_only":
-        return s.status in ("translated", "needs_review")
+        return s.status in ("translated", "needs_review", "in_review", "changes_requested")
     return draft and s.status in ("translated", "in_review", "needs_review", "changes_requested")
 
 
@@ -67,14 +67,12 @@ def _keep_original_sounds(db: Session, p: Project, c: Ctx) -> int:
     vocals = st.path(work(p.id, "sep/vocals.wav"))
     if not wanted or not vocals.exists():
         return 0
-    x = ff.read_wav(str(vocals), ff.SR)
     n = 0
     for s in wanted:
-        a0, a1 = int(s.start_ms * ff.SR / 1000), int(s.end_ms * ff.SR / 1000)
-        clip = x[a0:a1]
+        clip = ff.read_slice(vocals, s.start_ms, s.end_ms)
         if len(clip) < ff.SR // 20:
             continue
-        clip = ff.fade_edges(clip.mean(axis=1, keepdims=True) if clip.shape[1] > 1 else clip, 20)
+        clip = ff.fade_edges(clip, 20)
         aid = uuid.uuid4().hex[:16]
         key = pkey(p.id, "seg", s.id, f"{aid}.wav")
         ff.write_wav(st.ensure_parent(key), clip)

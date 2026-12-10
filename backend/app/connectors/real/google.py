@@ -209,8 +209,11 @@ class Gemini(LLMConnector):
         return BackTranslation(**self._obj(p))
 
     def speaker_profile(self, audio_path, sample_text) -> SpeakerProfile:
-        d = self._obj('Describe the speaker. Return JSON {"gender": "male|female", "age": "child|young|adult|senior", "tone": str}. '
-                       f"Sample: {sample_text!r}", audio_path)
+        how = "Listen to the audio and judge the VOICE (pitch, age, energy), not just the words. " if audio_path else ""
+        d = self._obj(f"{how}Describe this one speaker so a matching voice actor can be cast. Return JSON "
+                      '{"gender": "male|female", "age": "child|young|adult|senior", '
+                      '"tone": "3 to 5 plain words about the sound, e.g. warm, energetic, childlike, deep, calm"}. '
+                      f"What they say: {sample_text!r}", audio_path)
         try:
             return SpeakerProfile(**{k: v for k, v in d.items() if k in SpeakerProfile.model_fields})
         except ValueError:

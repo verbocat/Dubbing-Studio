@@ -243,6 +243,10 @@ class FakeTTS(_Fake, TTSConnector):
         return TTSResult(wav_path=out_path, duration_ms=int(dur_s * 1000), applied_rate=req.rate, sent_text=self.adapt_text(req))
 
 
+FAKE_VOICE_LOOK = {"fake_aarav": ("adult", "warm calm narration"), "fake_meera": ("adult", "warm friendly"),
+                   "fake_rohan": ("young", "energetic playful youthful"), "fake_sara": ("young", "cheerful energetic bright")}
+
+
 class FakeVoices(_Fake, VoiceProvider):
     name = "fake"
 
@@ -254,8 +258,9 @@ class FakeVoices(_Fake, VoiceProvider):
         self._faults()
         out = []
         for vid, name, g, tags in FAKE_VOICES:
+            age, style = FAKE_VOICE_LOOK.get(vid, ("adult", ""))
             out.append(VoiceInfo(provider="fake", provider_voice_id=vid, name=name, languages=["en", "hi"], gender=g,
-                                 age="adult", accent="neutral", licence="test voice",
+                                 age=age, style=style, accent="neutral", licence="test voice",
                                  caps=VoiceCaps(supports_tags=tags, supports_rate=True)))
         return [v for v in out if not language or language in v.languages]
 

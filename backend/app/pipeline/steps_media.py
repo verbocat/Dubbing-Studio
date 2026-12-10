@@ -19,9 +19,10 @@ from app.connectors.base import (
 )
 from app.core.config import get_settings
 from app.core.errors import ApiError
-from app.models import MediaAsset, Project, Segment, Speaker, Track
+from app.models import MediaAsset, Project, Segment, Speaker, Track, Voice
 from app.pipeline import segmenter
 from app.pipeline.context import Ctx, put_artifact
+from app.services import voice_match as vmatch
 from app.services import voices as vsvc
 from app.services.common import pkey
 from app.services.status import transition
@@ -116,6 +117,54 @@ def h_speakers(db, c: Ctx) -> str:
     return content_hash("speakers", c.chain)
 
 
+def _voice_sample(p: Project, words: list, label: str, max_s: float = 20.0) -> str | None:
+    """Up to ~20 s of this speaker's own voice, cut from the separated vocals, so age and gender are judged by ear."""
+    path = get_storage().path(work(p.id, "sep/vocals.wav"))
+    if not path.exists():
+        return None
+    runs: list[list[int]] = []
+    for w in sorted((w for w in words if w.speaker == label), key=lambda w: w.start_ms):
+        if runs and w.start_ms - runs[-1][1] < 400:
+            runs[-1][1] = max(runs[-1][1], w.end_ms)
+        else:
+            runs.append([w.start_ms, w.end_ms])
+    runs.sort(key=lambda r: r[0] - r[1])  # longest runs first
+    parts, total = [], 0.0
+    for a, b in runs:
+        if total >= max_s:
+            break
+        parts.append(ff.read_slice(path, a, min(b, a + 8000)))
+        total += (b - a) / 1000
+    if not parts or total < 1.0:
+        return None
+    import numpy as np
+
+    out = get_settings().tmp_dir / f"spk_{p.id}_{label}.wav"
+    ff.write_wav(str(out), np.concatenate(parts, axis=0))
+    return str(out)
+
+
+def describe_speaker(p: Project, tr, label: str, job_id: str | None = None) -> SpeakerProfile:
+    """Gender, age group and tone of one speaker, judged from a sample of their own voice plus what they say."""
+    sample = " ".join(w.text for w in tr.words if w.speaker == label)[:300]
+    if not sample:
+        return SpeakerProfile()
+    llm = registry.get("llm")
+    audio = None
+    try:
+        audio = _voice_sample(p, tr.words, label)
+    except Exception as exc:  # noqa: BLE001  no audio sample: the profile falls back to the words alone
+        log.warning("voice sample skipped for %s: %s", label, exc)
+    try:
+        return run_connector(llm, "speaker_profile", lambda: llm.speaker_profile(audio, sample), units=1, project_id=p.id, job_id=job_id)
+    except (PermanentError, TransientError) as exc:  # the profile only guides the voice choice: never stop the dub for it
+        log.warning("speaker profile skipped for %s: %s", label, exc)
+        return SpeakerProfile()
+    finally:
+        if audio:
+            Path(audio).unlink(missing_ok=True)
+
+
 def run_speakers(db: Session, c: Ctx) -> dict:
     p = db.get(Project, c.project_id)
     tr = _load_transcript(db, p.id)
@@ -127,32 +176,29 @@ def run_speakers(db: Session, c: Ctx) -> dict:
     db.flush()
     llm = registry.get("llm")
     existing = {s.label: s for s in db.query(Speaker).filter_by(project_id=p.id).all()}
-    used: set[str] = {s.voice_id for s in existing.values() if s.voice_id}
+    fresh: list[Speaker] = []
     for i, lab in enumerate(labels):
         if lab in existing:
             continue
-        sample = " ".join(w.text for w in tr.words if w.speaker == lab)[:300]
-        prof = SpeakerProfile()
-        if sample:
-            try:
-                prof = run_connector(llm, "speaker_profile", lambda: llm.speaker_profile(None, sample), units=1, project_id=p.id, job_id=c.job_id)
-            except (PermanentError, TransientError) as exc:  # the profile only suggests a voice: never stop the dub for it
-                log.warning("speaker profile skipped for %s: %s", lab, exc)
+        prof = describe_speaker(p, tr, lab, c.job_id)
         spk = Speaker(project_id=p.id, label=lab, name=f"Speaker {i + 1}", gender=prof.gender, age=prof.age,
                       notes=prof.tone, color=PALETTE[i % len(PALETTE)])
-        v = vsvc.suggest(db, prof.gender, p.dub_lang, used)
-        if v:
-            spk.voice_id = v.id
-            used.add(v.id)
         db.add(spk)
         db.flush()
+        fresh.append(spk)
         db.add(Track(project_id=p.id, name=spk.name, type="main_character", color=spk.color, order=i))
+    db.flush()
+    # cast new speakers together, and re-cast any whose voice belongs to a service that is no longer switched on
+    stale = [s for s in existing.values() if not s.voice_locked and not (s.voice_id and (v := db.get(Voice, s.voice_id)) and vsvc.usable(v))]
+    cast = vmatch.auto_assign(db, p, fresh + stale)
+    for r in cast:
+        log.info("voice for %s: %s (%s)", r["name"], (r["voice"] or {}).get("name"), "; ".join(r["reasons"]))
     db.flush()
     # a track dedicated to background voices exists from the start but empty
     if not db.query(Track).filter_by(project_id=p.id, type="background_voices").first():
         db.add(Track(project_id=p.id, name="Background voices", type="background_voices", color="#7a84a6", order=50,
                      gain_db=-6.0, ducks_background=False))
-    return {"speakers": len(labels)}
+    return {"speakers": len(labels), "cast": [{"speaker": r["name"], "voice": (r["voice"] or {}).get("name")} for r in cast]}
 
 
 def h_segment(db, c: Ctx) -> str:

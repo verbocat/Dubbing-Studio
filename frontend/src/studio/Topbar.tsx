@@ -8,7 +8,7 @@ import { bytes } from '../lib/format'
 import { confirm, toast } from '../state/ui'
 import { useAuth } from '../state/auth'
 import { runAction } from '../keyboard/dispatcher'
-import { useMyVoices } from './bits'
+import { useAiOnly, useMyVoices } from './bits'
 import { useStudio } from './store'
 
 function SaveStatus() {
@@ -40,6 +40,7 @@ function BatchDialog({ onClose }: { onClose: () => void }) {
   const ctl = useStudio()
   const speakers = useSel(ctl.store, (s) => s.speakers)
   const voices = useMyVoices()
+  const aiOnly = useAiOnly()
   const [sp, setSp] = useState(speakers[0]?.id ?? '')
   const [voice, setVoice] = useState('')
   const stale = useSel(ctl.store, (s) => s.segments.filter((x) => x.audio_stale && x.translation.trim()).length)
@@ -75,16 +76,18 @@ function BatchDialog({ onClose }: { onClose: () => void }) {
           ))}
         </select>
       </Field>
-      <div className="mb-4">
-        <Button
-          onClick={async () => {
-            const r = await ctl.post<{ count: number }>('/segments/bulk', { speaker_id: sp, action: 'approve' })
-            if (r) done(`Approved ${r.count} lines.`)
-          }}
-        >
-          <CheckCheck size={14} /> Approve all of this speaker
-        </Button>
-      </div>
+      {!aiOnly && (
+        <div className="mb-4">
+          <Button
+            onClick={async () => {
+              const r = await ctl.post<{ count: number }>('/segments/bulk', { speaker_id: sp, action: 'approve' })
+              if (r) done(`Approved ${r.count} lines.`)
+            }}
+          >
+            <CheckCheck size={14} /> Approve all of this speaker
+          </Button>
+        </div>
+      )}
       <Field label="Apply a voice to all lines of this speaker" htmlFor="b-vo">
         <select id="b-vo" className="kt-select" value={voice} onChange={(e) => setVoice(e.target.value)}>
           <option value="">Choose a voice</option>
@@ -160,6 +163,7 @@ export default function Topbar({ onBack }: { onBack: () => void }) {
   const ctl = useStudio()
   const { isStaff, user } = useAuth()
   const project = useSel(ctl.store, (s) => s.project)
+  const aiOnly = useAiOnly()
   const canUndo = useSel(ctl.store, (s) => s.canUndo)
   const canRedo = useSel(ctl.store, (s) => s.canRedo)
   const [batch, setBatch] = useState(false)
@@ -223,9 +227,11 @@ export default function Topbar({ onBack }: { onBack: () => void }) {
       ) : null}
       {isStaff && (
         <>
-          <Button size="sm" variant="primary" onClick={signoff}>
-            <CheckCheck size={13} /> Sign off
-          </Button>
+          {!aiOnly && (
+            <Button size="sm" variant="primary" onClick={signoff}>
+              <CheckCheck size={13} /> Sign off
+            </Button>
+          )}
           <Button size="sm" onClick={() => setExp(true)}>
             <Download size={13} /> Export
           </Button>

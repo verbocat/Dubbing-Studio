@@ -16,7 +16,7 @@ def upsert(db: Session, vi: VoiceInfo, *, in_account: bool = True, source: str =
         v = Voice(provider=vi.provider, provider_voice_id=vi.provider_voice_id, name=vi.name, source=source)
         db.add(v)
     v.name, v.languages, v.gender, v.age, v.accent = vi.name, vi.languages, vi.gender, vi.age, vi.accent
-    v.preview_url, v.licence, v.caps = vi.preview_url, vi.licence, vi.caps.model_dump()
+    v.preview_url, v.licence, v.caps = vi.preview_url, vi.licence, {**vi.caps.model_dump(), "style": vi.style}
     if source == "library":
         v.in_account = in_account and not vi.needs_add_to_account
     if owner and not v.owner_id:

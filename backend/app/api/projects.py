@@ -389,7 +389,7 @@ def speaker_out(s: Speaker, db: Session) -> dict:
     v = db.get(Voice, s.voice_id) if s.voice_id else None
     return {"id": s.id, "label": s.label, "name": s.name, "gender": s.gender, "age": s.age, "notes": s.notes, "color": s.color,
             "voice_id": s.voice_id, "voice": {"id": v.id, "name": v.name, "provider": v.provider, "source": v.source} if v else None,
-            "voice_locked": s.voice_locked, "settings": s.settings,
+            "voice_locked": s.voice_locked, "settings": s.settings, "voice_match": (s.settings or {}).get("voice_match"),
             "consent": bool(v and v.consent_id) if v else None}
 
 
@@ -416,6 +416,43 @@ def patch_speaker(sid: str, body: dict, a: Access = Depends(get_access), db: Ses
         db.query(Segment).filter_by(speaker_id=s.id, voice_override_id=None).update({"audio_stale": True})
         audit(db, a.user.id, "speaker.voice", a.project.id, s.id, voice=v.id)
     return speaker_out(s, db)
+
+
+@router.post("/projects/{project_id}/speakers/auto-voices")
+def auto_voices(body: dict, a: Access = Depends(get_access), db: Session = Depends(get_db)):
+    """Cast every speaker with the best-fitting voice (gender, age, accent, tone; no two speakers share a voice).
+    dry_run=true only shows the choice. include_library also searches the voice library (a chosen voice is then added to the account)."""
+    a.require_manage()
+    from app.connectors.base import PermanentError, TransientError
+    from app.services import voice_match as vmatch
+
+    speakers = db.query(Speaker).filter_by(project_id=a.project.id).order_by(Speaker.label).all()
+    if body.get("speaker_ids"):
+        speakers = [s for s in speakers if s.id in body["speaker_ids"]]
+    include_library = bool(body.get("include_library"))
+    if body.get("redetect") and not body.get("dry_run"):  # listen to each speaker again before casting
+        from app.pipeline.steps_media import _load_transcript, describe_speaker
+
+        tr = _load_transcript(db, a.project.id)
+        for s in speakers:
+            prof = describe_speaker(a.project, tr, s.label)
+            if prof.gender or prof.age or prof.tone:
+                s.gender, s.age, s.notes = prof.gender or s.gender, prof.age or s.age, prof.tone or s.notes
+        db.flush()
+    if include_library:
+        try:
+            for g in sorted({s.gender for s in speakers if s.gender}):
+                vsvc.sync_catalog(db, a.project.dub_lang, {"library": True, "gender": g})
+            db.flush()
+        except (PermanentError, TransientError) as e:
+            raise ApiError(502, f"The voice library could not be searched: {str(e)[:160]}", "voice_library_failed") from e
+    res = vmatch.auto_assign(db, a.project, speakers, include_library=include_library, reset_lines=bool(body.get("reset_lines")),
+                             dry_run=bool(body.get("dry_run")))
+    if not body.get("dry_run"):
+        audit(db, a.user.id, "speaker.auto_voices", a.project.id, None, count=len(res))
+        db.flush()
+    return {"items": res, "dry_run": bool(body.get("dry_run")),
+            "stale": db.query(Segment).filter_by(project_id=a.project.id, audio_stale=True).count()}
 
 
 @router.post("/projects/{project_id}/speakers/merge")
