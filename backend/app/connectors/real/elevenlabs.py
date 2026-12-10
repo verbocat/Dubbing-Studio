@@ -102,6 +102,10 @@ class ElevenLabsTTS(TTSConnector):
 
     def adapt_text(self, req: TTSRequest) -> str:
         text = strip_tags(req.text)
+        if not text and req.text.strip():  # a sound line such as "[laughs]": the tag IS the text
+            if not self.voice_caps(req.voice_id, req.model).supports_tags:
+                raise PermanentError("This voice model cannot perform sounds like [laughs]. Use eleven_v3 or later, or keep the original sound.")
+            return req.text.strip()
         for p in req.pronunciations:  # respelling fallback (provider dictionaries need a pre-created locator)
             if p.get("word") and p.get("say"):
                 text = text.replace(p["word"], p["say"])

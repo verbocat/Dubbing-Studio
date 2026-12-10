@@ -186,7 +186,10 @@ def run_segment(db: Session, c: Ctx) -> dict:
     rules = p.non_speech_rules or {}
     for e in tr.events:
         rule = rules.get(e.label.strip("()[] ").lower(), rules.get("default", "leave"))
+        near = min((x for x in drafts), key=lambda x: min(abs(x.start_ms - e.end_ms), abs(x.end_ms - e.start_ms)), default=None)
+        spk = spk_by_label.get(near.speaker) if near else None  # the nearest speaker owns the sound, so it can get a voice
         seg = Segment(project_id=p.id, idx=n, start_ms=e.start_ms, end_ms=max(e.end_ms, e.start_ms + 100), text=e.label,
+                      speaker_id=spk.id if spk else None, track_id=track_by_spk.get(spk.id) if spk else None,
                       translation=e.label if rule == "dub" else "", kind="effort_non_speech",
                       status="approved", status_reason=f"non-speech: {rule}", audio_stale=False)
         db.add(seg)

@@ -32,7 +32,7 @@ def cps_for(voice: Voice | None, lang: str) -> float:
 
 
 def calibrate(voice: Voice | None, text: str, measured_ms: int) -> None:
-    if not voice or measured_ms < 300:
+    if not voice or measured_ms < 300 or not strip_tags(text):  # sound lines have no speaking speed
         return
     obs = len(strip_tags(text)) / (measured_ms / 1000)
     voice.cps = obs if voice.cps < 3 else 0.7 * voice.cps + 0.3 * obs
@@ -65,7 +65,7 @@ def synth(project: Project, text: str, voice: Voice, delivery: Delivery | None, 
     key = content_hash(tts.name, req.model, req.voice_id, req.language, req.text, req.rate,
                        delivery.model_dump() if delivery else None, req.pronunciations)
     tmp = str(get_settings().tmp_dir / f"{uuid.uuid4().hex}.wav")
-    return run_connector(tts, "synthesize", lambda: tts.synthesize(req, tmp), cache_key=key, units=len(strip_tags(text)),
+    return run_connector(tts, "synthesize", lambda: tts.synthesize(req, tmp), cache_key=key, units=len(strip_tags(text)) or len(text),
                          project_id=project.id, job_id=job_id, encode=_enc, decode=_dec)
 
 

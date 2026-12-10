@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from app.storage.local import get_storage
 
 _POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tts")  # GLOBAL cap across requests and jobs
 _pool_lock = threading.Lock()
-AUDIO_KINDS = ("dialogue", "background_voice")
+AUDIO_KINDS = ("dialogue", "background_voice", "effort_non_speech")  # a non-speech line is voiced only when it has text, e.g. "[laughs]"
 HUMAN_STATES = ("translated", "in_review", "changes_requested", "needs_review", "approved", "audio_rendered")
 
 
@@ -57,6 +58,34 @@ def h_voice(db, c: Ctx) -> str:
                           s.speed, s.delivery) for s in _segs(db, p.id)])
 
 
+def _keep_original_sounds(db: Session, p: Project, c: Ctx) -> int:
+    """Non-speech sounds with the 'leave' rule (laughs, gasps...) keep the ORIGINAL sound: the mix only holds the
+    background stem, so without this the sound would vanish from the dub."""
+    st = get_storage()
+    wanted = [s for s in _segs(db, p.id) if s.kind == "effort_non_speech" and not (s.translation or "").strip()
+              and not s.active_audio_id and s.status != "rejected" and _only(c, s)]
+    vocals = st.path(work(p.id, "sep/vocals.wav"))
+    if not wanted or not vocals.exists():
+        return 0
+    x = ff.read_wav(str(vocals), ff.SR)
+    n = 0
+    for s in wanted:
+        a0, a1 = int(s.start_ms * ff.SR / 1000), int(s.end_ms * ff.SR / 1000)
+        clip = x[a0:a1]
+        if len(clip) < ff.SR // 20:
+            continue
+        clip = ff.fade_edges(clip.mean(axis=1, keepdims=True) if clip.shape[1] > 1 else clip, 20)
+        aid = uuid.uuid4().hex[:16]
+        key = pkey(p.id, "seg", s.id, f"{aid}.wav")
+        ff.write_wav(st.ensure_parent(key), clip)
+        db.add(SegmentAudio(id=aid, segment_id=s.id, storage_key=key, source="original", duration_ms=int(len(clip) * 1000 / ff.SR),
+                            provider="original", meta={"kept_from": "vocals"}))
+        s.active_audio_id, s.audio_stale = aid, False
+        n += 1
+    db.commit()
+    return n
+
+
 def run_voice(db: Session, c: Ctx, draft: bool = False) -> dict:
     p = db.get(Project, c.project_id)
     spks = {s.id: s for s in db.query(Speaker).filter_by(project_id=p.id)}
@@ -78,6 +107,7 @@ def run_voice(db: Session, c: Ctx, draft: bool = False) -> dict:
             s.status, s.status_reason = "needs_review", f"voice '{v.name}' belongs to another service ({v.provider}). Pick a voice in Speakers."
             continue
         todo.append((s, v))
+    kept = _keep_original_sounds(db, p, c)
     generated = failed = 0
     jobs = []
     for s, v in todo:
@@ -108,7 +138,7 @@ def run_voice(db: Session, c: Ctx, draft: bool = False) -> dict:
         generated += 1
         db.commit()  # short write transactions: worker threads log their connector calls concurrently
         c.progress((i + 1) / max(len(jobs), 1), "Generating voices")
-    return {"generated": generated, "failed": failed}
+    return {"generated": generated, "failed": failed, "kept_original": kept}
 
 
 def _next_gap(segs: list[Segment], k: int, duration_ms: int = 0) -> int:

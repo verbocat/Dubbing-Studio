@@ -52,3 +52,66 @@ def test_regenerate_rebuilds_the_mix(client, tmp_path):  # noqa: F811
     with session_scope() as s:
         steps = {x.step: x.status for x in s.query(JobStep).filter_by(job_id=jid)}
     assert steps["voice"] == "done" and steps["fit_audio"] == "done" and steps["mix"] == "done"
+
+
+def _add_sound(pid, translation, speaker):
+    from app.db.base import session_scope
+    from app.models import Segment, Speaker
+
+    with session_scope() as s:
+        spk = s.query(Speaker).filter_by(project_id=pid).first() if speaker else None
+        seg = Segment(project_id=pid, idx=99, start_ms=1000, end_ms=1800, text="[laughs]", translation=translation,
+                      speaker_id=spk.id if spk else None, kind="effort_non_speech", status="approved", audio_stale=False,
+                      status_reason="non-speech: leave" if not translation else "non-speech: dub")
+        s.add(seg)
+        s.flush()
+        return seg.id
+
+
+def _audio_of(sid):
+    from app.db.base import session_scope
+    from app.models import Segment, SegmentAudio
+
+    with session_scope() as s:
+        seg = s.get(Segment, sid)
+        a = s.get(SegmentAudio, seg.active_audio_id) if seg.active_audio_id else None
+        return (a.source, a.provider, a.duration_ms) if a else None
+
+
+def test_sound_line_leave_keeps_the_original_sound(client, tmp_path):  # noqa: F811
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    sid = _add_sound(pid, "", speaker=False)
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={"from_step": "voice", "force": True})
+    drain()
+    got = _audio_of(sid)
+    assert got and got[0] == "original" and got[2] > 500
+
+
+def test_sound_line_dub_is_spoken_by_the_speakers_voice(client, tmp_path):  # noqa: F811
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    sid = _add_sound(pid, "[laughs]", speaker=True)
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={"from_step": "voice", "force": True})
+    drain()
+    got = _audio_of(sid)
+    assert got and got[0] == "tts" and got[1] == "fake"
+
+
+def test_elevenlabs_sound_line_keeps_its_tag():
+    from app.connectors.base import PermanentError, TTSRequest
+    from app.connectors.real.elevenlabs import ElevenLabsTTS
+
+    t = ElevenLabsTTS()
+    assert t.adapt_text(TTSRequest(text="[laughs]", language="hi", voice_id="v", model="eleven_v3", delivery=None, rate=1.0)) == "[laughs]"
+    try:
+        t.adapt_text(TTSRequest(text="[laughs]", language="hi", voice_id="v", model="eleven_multilingual_v2", delivery=None, rate=1.0))
+        raise AssertionError("expected a clear error")
+    except PermanentError as e:
+        assert "cannot perform" in str(e)
