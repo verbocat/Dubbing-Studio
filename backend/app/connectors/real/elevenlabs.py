@@ -85,6 +85,15 @@ class ElevenLabsScribe(TranscriptionConnector):
         return TranscriptResult(words=words, events=events, language=j.get("language_code", language), has_diarization=diarize)
 
 
+_SOUNDS = (("laugh", "ha ha ha"), ("chuckle", "heh heh"), ("giggle", "hee hee"), ("sigh", "hah"), ("gasp", "oh"),
+           ("cough", "ahem"), ("scream", "ah"), ("cry", "hmm"), ("sob", "hmm"))
+
+
+def _sound_for(tag_text: str) -> str:
+    low = tag_text.lower()
+    return next((s for k, s in _SOUNDS if k in low), "hmm")
+
+
 class ElevenLabsTTS(TTSConnector):
     name = "elevenlabs_tts"
     cost_per_unit_usd = 0.30 / 1000  # per character (approximate)
@@ -105,7 +114,7 @@ class ElevenLabsTTS(TTSConnector):
         if not text and req.text.strip():  # a sound line such as "[laughs]": the tag IS the text
             if not self.voice_caps(req.voice_id, req.model).supports_tags:
                 raise PermanentError("This voice model cannot perform sounds like [laughs]. Use eleven_v3 or later, or keep the original sound.")
-            return req.text.strip()
+            return f"{req.text.strip()} {_sound_for(req.text)}"  # the service rejects a line that is only a tag
         for p in req.pronunciations:  # respelling fallback (provider dictionaries need a pre-created locator)
             if p.get("word") and p.get("say"):
                 text = text.replace(p["word"], p["say"])

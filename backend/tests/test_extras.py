@@ -109,7 +109,7 @@ def test_elevenlabs_sound_line_keeps_its_tag():
     from app.connectors.real.elevenlabs import ElevenLabsTTS
 
     t = ElevenLabsTTS()
-    assert t.adapt_text(TTSRequest(text="[laughs]", language="hi", voice_id="v", model="eleven_v3", delivery=None, rate=1.0)) == "[laughs]"
+    assert t.adapt_text(TTSRequest(text="[laughs]", language="hi", voice_id="v", model="eleven_v3", delivery=None, rate=1.0)) == "[laughs] ha ha ha"
     try:
         t.adapt_text(TTSRequest(text="[laughs]", language="hi", voice_id="v", model="eleven_multilingual_v2", delivery=None, rate=1.0))
         raise AssertionError("expected a clear error")
