@@ -2,13 +2,21 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 from sqlalchemy.orm import Session
 
 from app.audio import ff
 from app.connectors import registry
-from app.connectors.base import SpeakerProfile, TranscriptResult, content_hash, run_connector
+from app.connectors.base import (
+    PermanentError,
+    SpeakerProfile,
+    TranscriptResult,
+    TransientError,
+    content_hash,
+    run_connector,
+)
 from app.core.config import get_settings
 from app.core.errors import ApiError
 from app.models import MediaAsset, Project, Segment, Speaker, Track
@@ -20,6 +28,8 @@ from app.services.status import transition
 from app.storage.local import get_storage
 
 PALETTE = ["#5b6cff", "#10b981", "#f5b84a", "#ff6b81", "#8a3ffc", "#22d3ee", "#f97316", "#a3e635"]
+
+log = logging.getLogger("pipeline")
 
 
 def work(pid: str, name: str) -> str:
@@ -122,8 +132,12 @@ def run_speakers(db: Session, c: Ctx) -> dict:
         if lab in existing:
             continue
         sample = " ".join(w.text for w in tr.words if w.speaker == lab)[:300]
-        prof = run_connector(llm, "speaker_profile", lambda: llm.speaker_profile(None, sample), units=1, project_id=p.id, job_id=c.job_id) \
-            if sample else SpeakerProfile()
+        prof = SpeakerProfile()
+        if sample:
+            try:
+                prof = run_connector(llm, "speaker_profile", lambda: llm.speaker_profile(None, sample), units=1, project_id=p.id, job_id=c.job_id)
+            except (PermanentError, TransientError) as exc:  # the profile only suggests a voice: never stop the dub for it
+                log.warning("speaker profile skipped for %s: %s", lab, exc)
         spk = Speaker(project_id=p.id, label=lab, name=f"Speaker {i + 1}", gender=prof.gender, age=prof.age,
                       notes=prof.tone, color=PALETTE[i % len(PALETTE)])
         v = vsvc.suggest(db, prof.gender, p.dub_lang, used)

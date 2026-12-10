@@ -160,7 +160,7 @@ class Gemini(LLMConnector):
         return _creds_health()
 
     def _gen(self, parts: list[dict], json_out: bool = True) -> str:
-        model = self.cfg.get("model", "gemini-2.5-flash")
+        model = self.cfg.get("model", "gemini-3.5-flash-lite")
         key = os.environ.get("GEMINI_API_KEY")
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         headers = {"x-goog-api-key": key} if key else {"Authorization": f"Bearer {_bearer()}"}

@@ -6,6 +6,8 @@ _tmp = tempfile.mkdtemp(prefix="nd_test_")
 os.environ["DATA_DIR"] = _tmp
 os.environ["DATABASE_URL"] = f"sqlite:///{Path(_tmp, 't.db').as_posix()}"
 os.environ["SECRET_KEY"] = "test-secret"
+# Tests must never reach a real service: point at a missing file so every connector defaults to the free fake.
+os.environ["CONNECTORS_FILE"] = str(Path(_tmp, "no_connectors.yaml"))
 
 import pytest  # noqa: E402
 
