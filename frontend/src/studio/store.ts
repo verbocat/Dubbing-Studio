@@ -85,8 +85,8 @@ export const initialState = (): StudioState => ({
   loop: false,
 })
 
-export type PatchFields = Partial<Pick<Segment, 'translation' | 'start' | 'end' | 'speaker_id' | 'track_id' | 'kind' | 'speed' | 'gain_db' | 'voice_override_id' | 'delivery' | 'cut_off_ms'>>
-const PATCH_KEYS: (keyof PatchFields)[] = ['translation', 'start', 'end', 'speaker_id', 'track_id', 'kind', 'speed', 'gain_db', 'voice_override_id', 'delivery', 'cut_off_ms']
+export type PatchFields = Partial<Pick<Segment, 'translation' | 'start' | 'end' | 'speaker_id' | 'track_id' | 'kind' | 'speed' | 'gain_db' | 'fx' | 'voice_override_id' | 'delivery' | 'cut_off_ms'>>
+const PATCH_KEYS: (keyof PatchFields)[] = ['translation', 'start', 'end', 'speaker_id', 'track_id', 'kind', 'speed', 'gain_db', 'fx', 'voice_override_id', 'delivery', 'cut_off_ms']
 const MIN_LEN = 0.1
 
 interface HistoryEntry {
@@ -154,6 +154,7 @@ export class StudioController {
     window.removeEventListener('online', this.onlineHandler)
     clearInterval(this.retry)
     clearTimeout(this.timer)
+    clearTimeout(this.remixTimer)
     clearTimeout(this.segRefreshTimer)
   }
 
@@ -332,6 +333,18 @@ export class StudioController {
     this.set({ save: { status: 'saving', pending: this.pending.size } })
     clearTimeout(this.timer)
     this.timer = setTimeout(() => void this.flush(), o.immediate ? 0 : 700)
+    if ('gain_db' in clean || 'fx' in clean) this.scheduleRemix()
+  }
+
+  /** After volume or voice tweaks settle, rebuild the final mix (local work, free) so Final mix and the export match what was just heard. */
+  private remixTimer: ReturnType<typeof setTimeout> | undefined
+  scheduleRemix = () => {
+    clearTimeout(this.remixTimer)
+    this.remixTimer = setTimeout(async () => {
+      await this.flushNow()
+      const r = await this.post<{ job_id: string }>('/remix')
+      if (r) this.set((s) => ({ jobsRunning: s.jobsRunning + 1 }))
+    }, 2500)
   }
 
   flushNow = () => {

@@ -10,6 +10,7 @@ import { useAuth } from '../state/auth'
 import { runAction } from '../keyboard/dispatcher'
 import { useAiOnly, useMyVoices } from './bits'
 import { useStudio } from './store'
+import { BatchActing, BatchTweaks } from './tweaks'
 
 function SaveStatus() {
   const ctl = useStudio()
@@ -88,6 +89,8 @@ function BatchDialog({ onClose }: { onClose: () => void }) {
           </Button>
         </div>
       )}
+      <BatchTweaks speakerId={sp} />
+      <BatchActing speakerId={sp} />
       <Field label="Apply a voice to all lines of this speaker" htmlFor="b-vo">
         <select id="b-vo" className="kt-select" value={voice} onChange={(e) => setVoice(e.target.value)}>
           <option value="">Choose a voice</option>

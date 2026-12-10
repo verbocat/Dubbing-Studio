@@ -9,6 +9,7 @@ import { toast } from '../../state/ui'
 import { useStudio } from '../store'
 import { useEngine } from '../ctx'
 import { Section, WordDiff, num, useAiOnly, useMyVoices, usePrimary } from '../bits'
+import { BatchActing, BatchTweaks, InstantTweaks } from '../tweaks'
 
 const OWN = '__own__' // clears the line's own voice, so the speaker's voice is used
 
@@ -39,6 +40,8 @@ function Bulk() {
           <RefreshCw size={14} /> Regenerate voice
         </Button>
       </div>
+      <BatchTweaks ids={ids} />
+      <BatchActing ids={ids} />
       <Field label="Move to track" htmlFor="bulk-track">
         <select id="bulk-track" className="kt-select" defaultValue="" onChange={(e) => e.target.value && bulk('track', e.target.value)}>
           <option value="">Choose a track</option>
@@ -324,11 +327,9 @@ export default function SegmentTab() {
             ))}
           </select>
         </Field>
-        <Field label={`Speed ${seg.speed.toFixed(2)}x`} htmlFor="spd">
+        <InstantTweaks seg={seg} />
+        <Field label={`Speed when the voice is generated ${seg.speed.toFixed(2)}x`} htmlFor="spd" hint="Needs Regenerate. For an instant speed change use Speed in the tweaks above.">
           <input id="spd" type="range" min="0.7" max="1.5" step="0.01" className="w-full" value={seg.speed} onChange={(e) => ctl.queuePatch(seg.id, { speed: num(e.target.value, 1) })} />
-        </Field>
-        <Field label={`Gain ${seg.gain_db.toFixed(1)} dB`} htmlFor="gn">
-          <input id="gn" type="range" min="-24" max="12" step="0.5" className="w-full" value={seg.gain_db} onChange={(e) => ctl.queuePatch(seg.id, { gain_db: num(e.target.value, 0) })} />
         </Field>
         <div className="grid grid-cols-2 gap-2">
           <Field label="Track" htmlFor="trk">

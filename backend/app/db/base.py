@@ -106,4 +106,31 @@ def get_db() -> Iterator[Session]:
 def init_db() -> None:
     from app import models  # noqa: F401  (register tables)
 
-    Base.metadata.create_all(get_engine())
+    eng = get_engine()
+    Base.metadata.create_all(eng)
+    _add_missing_columns(eng)
+
+
+def _add_missing_columns(eng) -> None:
+    """create_all only makes new tables. A database made by an older version gets the columns added since, so no manual step is needed."""
+    from sqlalchemy import inspect, text
+
+    insp = inspect(eng)
+    for table in Base.metadata.sorted_tables:
+        if not insp.has_table(table.name):
+            continue
+        have = {c["name"] for c in insp.get_columns(table.name)}
+        for col in table.columns:
+            if col.name in have or col.primary_key:
+                continue
+            dflt = ""
+            d = col.default.arg if col.default is not None and not col.default.is_callable else None
+            if d is not None:
+                dflt = f" DEFAULT {int(d) if isinstance(d, bool) else d!r}" if isinstance(d, (bool, int, float, str)) else ""
+            elif col.default is not None and col.default.is_callable and not col.nullable:
+                dflt = " DEFAULT '{}'" if "JSON" in str(col.type).upper() else ""
+            null = "" if col.nullable else " NOT NULL"
+            if not col.nullable and not dflt:
+                null = ""  # no safe default to give existing rows: leave it nullable rather than fail the start
+            with eng.begin() as conn:
+                conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col.type.compile(eng.dialect)}{null}{dflt}'))

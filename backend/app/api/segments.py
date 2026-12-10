@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import page_out, rate_limit
 from app.audio import ff
+from app.audio import fx as fxm
 from app.auth.provider import Access, CurrentUser, current_user, get_access
 from app.connectors import registry
 from app.connectors.base import run_connector
@@ -31,7 +32,7 @@ from app.storage.local import get_storage, sign_url
 
 router = APIRouter(tags=["segments"])
 KINDS = ("dialogue", "background_voice", "effort_non_speech")
-EDITABLE = {"translation", "start", "end", "speaker_id", "track_id", "kind", "speed", "gain_db", "voice_override_id", "delivery", "cut_off_ms", "fade_in_ms", "fade_out_ms", "text"}
+EDITABLE = {"translation", "start", "end", "speaker_id", "track_id", "kind", "speed", "gain_db", "voice_override_id", "delivery", "cut_off_ms", "fade_in_ms", "fade_out_ms", "text", "fx"}
 
 
 # ----------------------------------------------------------------------------- output shape
@@ -53,7 +54,7 @@ def seg_out(seg: Segment, spk: dict[str, Speaker] | None = None, voices: dict[st
         "translation": seg.translation,
         "speaker_id": seg.speaker_id, "track_id": seg.track_id, "idx": seg.idx, "kind": seg.kind, "status": seg.status,
         "status_reason": seg.status_reason, "revision": seg.revision, "delivery": seg.delivery or {}, "voice_override_id": seg.voice_override_id,
-        "speed": seg.speed, "gain_db": seg.gain_db, "fade_in_ms": seg.fade_in_ms or 0, "fade_out_ms": seg.fade_out_ms or 0, "overlap_group_id": seg.overlap_group_id, "suspect_overlap": seg.suspect_overlap,
+        "speed": seg.speed, "gain_db": seg.gain_db, "fx": fxm.clean(seg.fx), "fade_in_ms": seg.fade_in_ms or 0, "fade_out_ms": seg.fade_out_ms or 0, "overlap_group_id": seg.overlap_group_id, "suspect_overlap": seg.suspect_overlap,
         "cut_off_ms": seg.cut_off_ms, "audio_stale": seg.audio_stale, "active_audio_id": seg.active_audio_id, "has_audio": bool(seg.active_audio_id),
         "approved_revision": seg.approved_revision, "changed_since_approval": bool(seg.approved_revision and seg.approved_revision != seg.revision),
         "locked": seg.locked, "lock_user_id": seg.lock_user_id if seg.lock_expires and seg.lock_expires > now() else None,
@@ -85,7 +86,7 @@ def can_write(a: Access, s: Segment) -> None:
 def _snap(s: Segment) -> dict:
     return {"translation": s.translation, "text": s.text, "start_ms": s.start_ms, "end_ms": s.end_ms, "speaker_id": s.speaker_id,
             "track_id": s.track_id, "kind": s.kind, "speed": s.speed, "gain_db": s.gain_db, "voice_override_id": s.voice_override_id,
-            "delivery": s.delivery, "cut_off_ms": s.cut_off_ms}
+            "delivery": s.delivery, "cut_off_ms": s.cut_off_ms, "fx": s.fx or {}}
 
 
 def _check_same_speaker(db: Session, s: Segment, start: int, end: int, spk: str | None, kind: str) -> None:
@@ -170,6 +171,11 @@ def apply_edit(db: Session, a: Access, s: Segment, body: dict, reason: str = "")
             if v != getattr(s, key):
                 setattr(s, key, v)
                 ch.add(key if key == "speed" else "gain_db")
+    if "fx" in body:
+        new_fx = fxm.clean(body["fx"] if isinstance(body["fx"], dict) else {})
+        if new_fx != fxm.clean(s.fx):
+            s.fx = new_fx  # an instant tweak: the take stays, so nothing goes stale and nothing is paid for
+            ch.add("fx")
     for fk in ("fade_in_ms", "fade_out_ms"):
         if fk in body:
             setattr(s, fk, max(0, min(5000, int(body[fk]))))
@@ -342,7 +348,7 @@ def _restore(db: Session, a: Access, s: Segment, fields: dict, reason: str) -> N
     body = {}
     if "translation" in fields:
         body["translation"] = fields["translation"]
-    for k in ("speed", "gain_db", "kind", "delivery", "voice_override_id", "cut_off_ms", "speaker_id", "track_id"):
+    for k in ("speed", "gain_db", "fx", "kind", "delivery", "voice_override_id", "cut_off_ms", "speaker_id", "track_id"):
         if k in fields:
             body[k] = fields[k]
     if "start_ms" in fields or "end_ms" in fields:
@@ -497,6 +503,17 @@ def _regen(db: Session, a: Access, ids: list[str]) -> str:
     return j.id
 
 
+@router.post("/projects/{project_id}/remix", dependencies=[Depends(rate_limit("regen", 60))])
+def remix(a: Access = Depends(get_access), db: Session = Depends(get_db)):
+    """Rebuild the final mix (and, for AI only, the exported files) after volume or voice tweaks. Local work, no voice service is called."""
+    a.require_write()
+    steps = ["mix"]
+    if a.project.mode == "ai_only" and a.project.state in ("exported", "qc_blocked"):
+        steps += ["qc_export", "download"]
+    j = get_queue().enqueue(db, a.project.id, {"segment_ids": [], "only_steps": steps, "draft": True}, a.user.id, kind="regen")
+    return {"job_id": j.id}
+
+
 @router.post("/projects/{project_id}/segments/{sid}/regenerate", dependencies=[Depends(rate_limit("regen", 60))])
 def regenerate(sid: str, a: Access = Depends(get_access), db: Session = Depends(get_db)):
     s = load_seg(db, a, sid)
@@ -575,13 +592,36 @@ def activate_take(sid: str, audio_id: str, a: Access = Depends(get_access), db: 
     return seg_out(s, spk, voices, a.project.dub_lang)
 
 
+def tweaked_key(pid: str, sid: str, au: SegmentAudio, tweaks: dict) -> str:
+    """Storage key of the clip with the tweaks applied; it is made now if it does not exist yet."""
+    st = get_storage()
+    key = pkey(pid, "work", f"fx/{sid}_{au.id}_{fxm.key(tweaks)}.wav")
+    if not st.exists(key):
+        if not st.exists(au.storage_key):
+            raise ApiError(404, "This line's audio file is missing.", "no_audio")
+        try:
+            fxm.render(st.path(au.storage_key), st.ensure_parent(key), tweaks)
+        except ff.FFError as e:
+            raise ApiError(422, "These tweaks could not be applied to this line's audio.", "fx_failed") from e
+        fxm.forget_old(Path(st.path(key)).parent, f"{sid}_")
+    return key
+
+
 @router.get("/projects/{project_id}/segments/{sid}/audio-url")
-def audio_url(sid: str, a: Access = Depends(get_access), db: Session = Depends(get_db)):
+def audio_url(sid: str, pitch: float | None = None, tempo: float | None = None, bass: float | None = None, treble: float | None = None,
+              a: Access = Depends(get_access), db: Session = Depends(get_db)):
+    """The line's audio. With pitch / tempo / bass / treble given it is a live preview of those tweaks (nothing is saved);
+    otherwise it is the line's saved tweaks. The tweaked copy is made here in about a tenth of a second and cached."""
     s = load_seg(db, a, sid)
     au = db.get(SegmentAudio, s.active_audio_id) if s.active_audio_id else None
     if not au:
         raise ApiError(404, "This line has no audio yet.", "no_audio")
-    return {"url": sign_url(au.storage_key, a.user.id), "duration": ms_to_s(au.duration_ms)}
+    asked = {k: v for k, v in (("pitch", pitch), ("tempo", tempo), ("bass", bass), ("treble", treble)) if v is not None}
+    tweaks = fxm.clean(asked) if asked else fxm.clean(s.fx)
+    if not tweaks:
+        return {"url": sign_url(au.storage_key, a.user.id), "duration": ms_to_s(au.duration_ms)}
+    key = tweaked_key(a.project.id, s.id, au, tweaks)
+    return {"url": sign_url(key, a.user.id), "duration": ms_to_s(au.duration_ms / tweaks.get("tempo", 1.0))}
 
 
 # ----------------------------------------------------------------------------- script tab
@@ -686,6 +726,19 @@ def bulk(body: BulkIn, a: Access = Depends(get_access), db: Session = Depends(ge
                     n += 1
                 except ApiError:
                     pass
+    elif body.action in ("gain", "fx", "acting"):
+        v = body.value or {}
+        for s in segs:
+            if body.action == "gain":
+                edit = {"gain_db": v.get("value", 0)}
+            elif body.action == "fx":
+                edit = {"fx": {**fxm.clean(s.fx), **{k: x for k, x in v.items() if k in fxm.LIMITS}}}  # only the sliders that were moved
+                if v.get("reset"):
+                    edit = {"fx": {}}
+            else:
+                edit = {"delivery": {**(s.delivery or {}), **{k: x for k, x in v.items() if k in ("emotion", "intensity", "pace", "volume")}}}
+            apply_edit(db, a, s, edit, f"bulk {body.action}")
+            n += 1
     elif body.action in ("track", "voice", "kind", "delivery"):
         a.require_manage() if body.action != "delivery" else None
         field = {"track": "track_id", "voice": "voice_override_id", "kind": "kind", "delivery": "delivery"}[body.action]

@@ -74,6 +74,13 @@ export type SegStatus =
   | 'audio_rendered'
   | 'rejected'
   | string
+/** Instant voice tweaks: no regenerating. pitch in semitones, tempo as a factor, bass and treble in dB. A missing key means "unchanged". */
+export interface Fx {
+  pitch?: number
+  tempo?: number
+  bass?: number
+  treble?: number
+}
 export interface Segment {
   id: string
   speaker: string
@@ -92,6 +99,7 @@ export interface Segment {
   voice_override_id: string | null
   speed: number
   gain_db: number
+  fx?: Fx
   overlap_group_id: string | null
   suspect_overlap: boolean
   cut_off_ms: number

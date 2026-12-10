@@ -65,6 +65,7 @@ export default function DeliveryTab() {
             ))}
           </div>
         </div>
+        <p className="m-0 mb-2 text-xs text-faint">Emotion, intensity, pace and volume here tell the voice how to act, so they need Regenerate. For instant changes to loudness, pitch, tone and speed, use the tweaks in the Segment tab.</p>
         <Field label={`Intensity ${d.intensity ?? 1} of 3`} htmlFor="int">
           <input id="int" type="range" min="0" max="3" step="1" className="w-full" value={d.intensity ?? 1} onChange={(e) => set({ intensity: Number(e.target.value) })} />
         </Field>

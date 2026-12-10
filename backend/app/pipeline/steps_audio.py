@@ -1,6 +1,7 @@
 """Steps 10-12: generate voice (global bounded concurrency), fit check (audio stage), mix."""
 from __future__ import annotations
 
+import logging
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +10,7 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from app.audio import ff, mixer
+from app.audio import fx as fxm
 from app.connectors import registry
 from app.connectors.base import PermanentError, content_hash, run_connector
 from app.core.errors import ApiError
@@ -28,6 +30,8 @@ _POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tts")  # GLOBAL ca
 _pool_lock = threading.Lock()
 AUDIO_KINDS = ("dialogue", "background_voice", "effort_non_speech")  # a non-speech line is voiced only when it has text, e.g. "[laughs]"
 HUMAN_STATES = ("translated", "in_review", "changes_requested", "needs_review", "approved", "audio_rendered")
+
+log = logging.getLogger("pipeline")
 
 
 def _segs(db: Session, pid: str) -> list[Segment]:
@@ -263,7 +267,7 @@ def h_mix(db, c: Ctx) -> str:
     from app.pipeline.context import get_artifact
 
     bg = get_artifact(db, p.id, "background")
-    return content_hash("mix", bg.hash if bg else "", p.duration_ms, [(s.id, s.active_audio_id, s.start_ms, s.gain_db, s.track_id, s.cut_off_ms) for s in segs], tr, (p.settings or {}).get("mix"), (p.settings or {}).get("qc_profile"))
+    return content_hash("mix", bg.hash if bg else "", p.duration_ms, [(s.id, s.active_audio_id, s.start_ms, s.gain_db, fxm.key(s.fx), s.track_id, s.cut_off_ms) for s in segs], tr, (p.settings or {}).get("mix"), (p.settings or {}).get("qc_profile"))
 
 
 def build_clips(db: Session, p: Project) -> list[mixer.ClipSpec]:
@@ -277,7 +281,17 @@ def build_clips(db: Session, p: Project) -> list[mixer.ClipSpec]:
         a = db.get(SegmentAudio, s.active_audio_id)
         if not a or not st.exists(a.storage_key):
             continue
-        clips.append(mixer.ClipSpec(track_id=s.track_id or default_track, start_ms=s.start_ms, path=str(st.path(a.storage_key)),
+        path = st.path(a.storage_key)
+        tweaks = fxm.clean(s.fx)
+        if tweaks:  # pitch / tempo / tone tweaks: the same copy the editor played
+            fkey = pkey(p.id, "work", f"fx/{s.id}_{a.id}_{fxm.key(tweaks)}.wav")
+            try:
+                if not st.exists(fkey):
+                    fxm.render(path, st.ensure_parent(fkey), tweaks)
+                path = st.path(fkey)
+            except Exception as exc:  # noqa: BLE001  a failed tweak never blocks the mix: the untouched take is used
+                log.warning("voice tweaks skipped for %s: %s", s.id, exc)
+        clips.append(mixer.ClipSpec(track_id=s.track_id or default_track, start_ms=s.start_ms, path=str(path),
                                     gain_db=s.gain_db, fade_out_ms=max(s.cut_off_ms or 0, s.fade_out_ms or 0), fade_in_ms=s.fade_in_ms or 0, seg_id=s.id))
     return clips
 

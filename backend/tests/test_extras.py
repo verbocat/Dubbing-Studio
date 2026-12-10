@@ -322,3 +322,97 @@ def test_two_children_do_not_get_a_grown_up_voice_or_the_same_voice():
         taken.add(v.id)
         got.append(v.name.split(" - ")[0])
     assert got == ["Jessica", "Laura"], got
+
+
+def test_voice_tweaks_are_clamped_and_neutral_values_vanish():
+    from app.audio import fx
+
+    assert fx.clean({"pitch": 99, "tempo": "x", "bass": 0, "treble": float("nan"), "junk": 1}) == {"pitch": 6.0}
+    assert fx.clean(None) == {} and fx.key({}) == "" and fx.key({"pitch": 1}) == fx.key({"pitch": 1.0}) != fx.key({"pitch": 2})
+    assert fx.filters({"tempo": 1.2, "bass": 3}).startswith("rubberband=tempo=1.2000:pitch=1.000000,bass=g=3.0")
+
+
+def test_a_database_from_an_older_version_gets_the_new_column(tmp_path):
+    from sqlalchemy import create_engine, inspect, text
+
+    from app.db.base import Base, _add_missing_columns
+
+    eng = create_engine(f"sqlite:///{tmp_path / 'old.db'}")
+    Base.metadata.create_all(eng)
+    with eng.begin() as c:
+        c.execute(text("ALTER TABLE segments DROP COLUMN fx"))
+    assert "fx" not in {x["name"] for x in inspect(eng).get_columns("segments")}
+    _add_missing_columns(eng)
+    _add_missing_columns(eng)  # running it again is harmless
+    assert "fx" in {x["name"] for x in inspect(eng).get_columns("segments")}
+
+
+def _first_voiced(client, pid):  # noqa: F811
+    drain()
+    return next(s for s in client.get(f"/api/dub/v2/projects/{pid}/segments").json()["items"] if s["has_audio"] and s["kind"] == "dialogue")
+
+
+def test_voice_tweaks_are_instant_and_free(client, tmp_path):  # noqa: F811
+    import soundfile as sf
+
+    from app.storage.local import get_storage
+
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    seg = _first_voiced(client, pid)
+    base = f"/api/dub/v2/projects/{pid}/segments/{seg['id']}"
+    plain = client.get(f"{base}/audio-url").json()
+    r = client.patch(base, json={"fx": {"pitch": 3, "tempo": 1.25, "bass": 20}, "gain_db": 3, "revision": seg["revision"]})
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["fx"] == {"pitch": 3.0, "tempo": 1.25, "bass": 12.0} and out["gain_db"] == 3
+    assert out["audio_stale"] is False and out["status"] == seg["status"] and out["active_audio_id"] == seg["active_audio_id"]  # nothing to regenerate
+    saved = client.get(f"{base}/audio-url").json()
+    assert saved["url"] != plain["url"] and abs(saved["duration"] - plain["duration"] / 1.25) < 0.02
+    preview = client.get(f"{base}/audio-url", params={"pitch": 3, "tempo": 1.25, "bass": 12}).json()
+    assert preview["url"].split("?")[0] == saved["url"].split("?")[0]  # the same cached copy
+    neutral = client.get(f"{base}/audio-url", params={"pitch": 0}).json()
+    assert neutral["url"].split("?")[0] == plain["url"].split("?")[0]  # asking for nothing gives the original take
+    key = saved["url"].split("/files/")[1].split("?")[0]
+    assert abs(sf.info(str(get_storage().path(key))).duration - plain["duration"] / 1.25) < 0.05
+
+
+def test_bulk_tweaks_only_touch_the_sliders_that_moved(client, tmp_path):  # noqa: F811
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    seg = _first_voiced(client, pid)
+    items = client.get(f"/api/dub/v2/projects/{pid}/segments").json()["items"]
+    ids = [s["id"] for s in items if s["kind"] == "dialogue"]
+    b = f"/api/dub/v2/projects/{pid}/segments/bulk"
+    assert client.post(b, json={"ids": ids, "action": "fx", "value": {"pitch": 2}}).json()["count"] == len(ids)
+    client.post(b, json={"ids": ids, "action": "fx", "value": {"treble": -4}})
+    client.post(b, json={"ids": ids, "action": "gain", "value": {"value": -3}})
+    now = {s["id"]: s for s in client.get(f"/api/dub/v2/projects/{pid}/segments").json()["items"]}
+    assert all(now[i]["fx"] == {"pitch": 2.0, "treble": -4.0} and now[i]["gain_db"] == -3 for i in ids)
+    assert now[seg["id"]]["audio_stale"] is False
+    client.post(b, json={"ids": ids, "action": "fx", "value": {"reset": True}})
+    assert all(s["fx"] == {} for s in client.get(f"/api/dub/v2/projects/{pid}/segments").json()["items"])
+    assert client.post(b, json={"ids": ids, "action": "acting", "value": {"intensity": 3}}).json()["count"] == len(ids)
+    assert all(s["delivery"].get("intensity") == 3 for s in client.get(f"/api/dub/v2/projects/{pid}/segments").json()["items"] if s["id"] in ids)
+
+
+def test_remix_uses_the_tweaked_copy_and_exports_again(client, tmp_path):  # noqa: F811
+    from app.storage.local import get_storage
+
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    seg = _first_voiced(client, pid)
+    base = f"/api/dub/v2/projects/{pid}/segments/{seg['id']}"
+    client.patch(base, json={"fx": {"pitch": -2}, "revision": seg["revision"]})
+    r = client.post(f"/api/dub/v2/projects/{pid}/remix")
+    assert r.status_code == 200 and r.json()["job_id"]
+    drain()
+    folder = get_storage().path(f"p/{pid}/work/fx")
+    assert any(f.name.startswith(seg["id"]) for f in folder.glob("*.wav"))
+    assert client.get(f"/api/dub/v2/projects/{pid}").json()["state"] == "exported"

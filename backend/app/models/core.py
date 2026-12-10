@@ -145,6 +145,7 @@ class Segment(Base):
     voice_override_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     speed: Mapped[float] = mapped_column(Float, default=1.0)
     gain_db: Mapped[float] = mapped_column(Float, default=0.0)
+    fx: Mapped[dict] = mapped_column(JSON, default=dict)  # instant tweaks: pitch, tempo, bass, treble (see app/audio/fx.py)
     overlap_group_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     suspect_overlap: Mapped[bool] = mapped_column(Boolean, default=False)
     cut_off_ms: Mapped[int] = mapped_column(Integer, default=0)

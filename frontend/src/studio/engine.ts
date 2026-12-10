@@ -1,9 +1,12 @@
 import { api, isAbort } from '../lib/api'
 import { BufferCache, dbToGain, getAudioContext, resumeAudio } from '../lib/audio'
-import type { MediaUrls, Segment, Track } from '../lib/types'
+import type { Fx, MediaUrls, Segment, Track } from '../lib/types'
 import { toast } from '../state/ui'
 import type { Monitor, StudioController } from './store'
 import { segmentAt } from './store'
+
+/** What the server needs to make the tweaked copy of a line. Always all four, so an unsaved edit is never mixed up with a saved one. */
+export const fxParams = (fx?: Fx) => ({ pitch: fx?.pitch ?? 0, tempo: fx?.tempo ?? 1, bass: fx?.bass ?? 0, treble: fx?.treble ?? 0 })
 
 interface TrackNode {
   gain: GainNode
@@ -33,6 +36,9 @@ export class Engine {
   private sources = new Set<AudioBufferSourceNode>()
   private epoch = 0
   private nodes = new Map<string, TrackNode>()
+  private segGain = new Map<string, GainNode>()
+  private previewSrc: AudioBufferSourceNode | null = null
+  private previewTok = 0
   private master: GainNode | null = null
   private loopRange: [number, number] | null = null
   private ac = new AbortController()
@@ -74,6 +80,8 @@ export class Engine {
       this.previewEl.pause()
       this.previewEl.removeAttribute('src')
     }
+    this.stopPreview()
+    this.segGain.clear()
     this.cache.clear()
     try {
       this.master?.disconnect()
@@ -314,14 +322,15 @@ export class Engine {
     }
   }
   private async buffer(seg: Segment): Promise<AudioBuffer | null> {
-    const key = `${seg.id}:${seg.active_audio_id}`
+    const fp = fxParams(seg.fx)
+    const key = `${seg.id}:${seg.active_audio_id}:${fp.pitch}:${fp.tempo}:${fp.bass}:${fp.treble}`
     const hit = this.cache.get(key)
     if (hit) return hit
     const run = this.inflight.get(key)
     if (run) return run
     const p = (async () => {
       try {
-        const u = await api.get<{ url: string }>(`/projects/${this.ctl.pid}/segments/${seg.id}/audio-url`, { signal: this.ac.signal, quiet: true })
+        const u = await api.get<{ url: string }>(`/projects/${this.ctl.pid}/segments/${seg.id}/audio-url`, { params: fp, signal: this.ac.signal, quiet: true })
         const res = await fetch(u.url, { signal: this.ac.signal })
         const ab = await res.arrayBuffer()
         const buf = await getAudioContext().decodeAudioData(ab)
@@ -369,7 +378,11 @@ export class Engine {
         const when = ctx.currentTime + Math.max(0, seg.start - now)
         src.start(when, offset)
         this.sources.add(src)
-        src.onended = () => this.sources.delete(src)
+        this.segGain.set(seg.id, g)
+        src.onended = () => {
+          this.sources.delete(src)
+          if (this.segGain.get(seg.id) === g) this.segGain.delete(seg.id)
+        }
       })
     }
   }
@@ -383,15 +396,45 @@ export class Engine {
     this.previewEl.currentTime = 0
     await this.previewEl.play().catch(() => {})
   }
-  stopPreview() {
+  stopPreview(cancel = true) {
+    if (cancel) this.previewTok++
     this.previewEl?.pause()
-  }
-  async previewSegment(segId: string) {
     try {
-      const u = await api.get<{ url: string }>(`/projects/${this.ctl.pid}/segments/${segId}/audio-url`, { signal: this.ac.signal })
-      await this.previewUrl(u.url)
+      this.previewSrc?.stop()
     } catch {
-      /* toast shown by the client */
+      /* already stopped */
+    }
+    this.previewSrc = null
+  }
+  /** Volume while a line is already playing: heard at once, no waiting for the next play. */
+  liveGain(segId: string, db: number) {
+    const g = this.segGain.get(segId)
+    if (g) g.gain.value = dbToGain(db)
+  }
+  /** Play one line exactly as it is now: its volume and its pitch / speed / tone tweaks, saved or not. */
+  async previewSegment(segId: string) {
+    const seg = this.ctl.seg(segId)
+    if (!seg?.has_audio) return
+    const tok = ++this.previewTok
+    try {
+      await resumeAudio()
+      const buf = await this.buffer(seg)
+      if (!buf || tok !== this.previewTok) return
+      this.stopPreview(false)
+      const ctx = getAudioContext()
+      const src = ctx.createBufferSource()
+      src.buffer = buf
+      const g = ctx.createGain()
+      g.gain.value = dbToGain(this.ctl.seg(segId)?.gain_db ?? seg.gain_db ?? 0)
+      src.connect(g)
+      g.connect(ctx.destination)
+      src.onended = () => {
+        if (this.previewSrc === src) this.previewSrc = null
+      }
+      this.previewSrc = src
+      src.start()
+    } catch {
+      /* a failed fetch already showed its own message */
     }
   }
 }
