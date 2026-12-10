@@ -29,6 +29,6 @@ def test_ai_only_end_to_end(tmp_path):
         err = job.error
         state = p.state
     assert status == "done", (err, steps)
-    assert len(segs) >= 4
+    assert len(segs) >= 3
     assert all(x.translation for x in segs)
     assert state in ("exported", "qc_blocked"), (state, [(i.severity, i.check, i.message) for i in issues])

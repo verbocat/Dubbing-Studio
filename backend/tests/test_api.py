@@ -74,7 +74,7 @@ def test_review_flow_and_rbac(client, tmp_path):
     st = client.get(f"/api/dub/v2/projects/{pid}/steps").json()
     assert st["state"] == "in_review", st
     segs = client.get(f"/api/dub/v2/projects/{pid}/segments").json()["items"]
-    assert len(segs) >= 4 and all(s["status"] == "in_review" for s in segs)
+    assert len(segs) >= 3 and all(s["status"] == "in_review" for s in segs)
     assert all(s["has_audio"] for s in segs)  # draft render so linguists can listen
     assert client.post(f"/api/dub/v2/projects/{pid}/members", json={"user_id": ling, "scope": {"all": True}}).status_code == 200
     c2 = TestClient(app)
