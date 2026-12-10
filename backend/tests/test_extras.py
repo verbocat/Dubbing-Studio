@@ -416,3 +416,29 @@ def test_remix_uses_the_tweaked_copy_and_exports_again(client, tmp_path):  # noq
     folder = get_storage().path(f"p/{pid}/work/fx")
     assert any(f.name.startswith(seg["id"]) for f in folder.glob("*.wav"))
     assert client.get(f"/api/dub/v2/projects/{pid}").json()["state"] == "exported"
+
+
+def test_ai_service_out_of_credit_never_stops_the_dub(client, tmp_path, monkeypatch):  # noqa: F811
+    from app.connectors.base import PermanentError
+    from app.connectors.fakes import FakeLLM
+    from app.pipeline import timing
+
+    calls = {"shorten": 0, "check": 0}
+
+    def no_credit(name):
+        def f(self, *a, **k):
+            calls[name] += 1
+            raise PermanentError('Google rejected the request (402): "Your prepayment credits are depleted."')
+        return f
+
+    monkeypatch.setattr(FakeLLM, "shorten", no_credit("shorten"))
+    monkeypatch.setattr(FakeLLM, "back_translate", no_credit("check"))
+    monkeypatch.setattr(timing, "estimate_ms", lambda *a, **k: 10**6)  # every line looks far too long, so shortening is tried
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    st = client.get(f"/api/dub/v2/projects/{pid}/steps").json()
+    assert calls["shorten"] >= 1, calls
+    assert st["state"] in ("exported", "qc_blocked"), st["state"]  # the run reached the end instead of stopping at step 8

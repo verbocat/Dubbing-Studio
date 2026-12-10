@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.audio import ff, loudness
 from app.connectors import registry
-from app.connectors.base import run_connector
+from app.connectors.base import PermanentError, TransientError, run_connector
 from app.core.text import numbers, strip_tags
 from app.core.timebase import SR
 from app.models import QcIssue, QcRun, Segment
@@ -173,8 +173,11 @@ def _roundtrip(db, project, s: Segment, path: str, tr: str, dub: str) -> list[Is
 
 def _backtranslate(project, s: Segment, tr: str) -> list[Issue]:
     llm = registry.get("llm")
-    bt = run_connector(llm, "back_translate", lambda: llm.back_translate(s.text, tr, project.source_lang, project.dub_lang),
-                       units=1, project_id=project.id)
+    try:
+        bt = run_connector(llm, "back_translate", lambda: llm.back_translate(s.text, tr, project.source_lang, project.dub_lang),
+                           units=1, project_id=project.id)
+    except (TransientError, PermanentError, ValueError):
+        return [Issue("translation", "unchecked", "minor", "The translation check could not run (AI service unavailable).", "Check the line by ear.", s.id, s.start_ms)]
     if bt.fidelity < 0.3:
         return [Issue("translation", "fidelity", "blocker", f"The translation may change the meaning ({bt.fidelity:.0%}). " + "; ".join(bt.issues), "Re-translate the line.", s.id, s.start_ms)]
     if bt.fidelity < 0.5:

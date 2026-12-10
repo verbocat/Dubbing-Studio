@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.audio import ff, mixer
 from app.audio import fx as fxm
 from app.connectors import registry
-from app.connectors.base import PermanentError, content_hash, run_connector
+from app.connectors.base import PermanentError, TransientError, content_hash, run_connector
 from app.core.errors import ApiError
 from app.models import Project, Segment, SegmentAudio, Speaker, Track, Voice
 from app.pipeline import timing
@@ -229,9 +229,13 @@ def run_fit_audio(db: Session, c: Ctx, draft: bool = False) -> dict:
                 break
             if dec.action == "shorten" and v and a.source == "tts":
                 cps = tsvc.cps_for(v, p.dub_lang)
-                opts = run_connector(llm, "shorten", lambda: llm.shorten(s.translation, timing.budget_chars(s.dur_ms, cps), p.dub_lang, "shorten",
-                                                                         spks[s.speaker_id].notes if s.speaker_id in spks else "", None, p.glossary, 1),
-                                     units=1, project_id=p.id, job_id=c.job_id)
+                try:
+                    opts = run_connector(llm, "shorten", lambda: llm.shorten(s.translation, timing.budget_chars(s.dur_ms, cps), p.dub_lang, "shorten",
+                                                                             spks[s.speaker_id].notes if s.speaker_id in spks else "", None, p.glossary, 1),
+                                         units=1, project_id=p.id, job_id=c.job_id)
+                except (PermanentError, TransientError, ValueError) as exc:
+                    log.warning("shortening skipped: %s: %s", type(exc).__name__, str(exc)[:160])
+                    opts = []
                 shortens += 1
                 fit["shortens"] = shortens
                 if opts and opts[0].strip() and len(opts[0]) < len(s.translation):

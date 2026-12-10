@@ -177,9 +177,14 @@ def run_fit_text(db: Session, c: Ctx) -> dict:
         while est > s.dur_ms * limit and tries < 3:
             tries += 1
             budget = timing.budget_chars(s.dur_ms, cps)
-            opts = run_connector(llm, "shorten", lambda: llm.shorten(s.translation, budget, p.dub_lang, "shorten", spks[s.speaker_id].notes if s.speaker_id in spks else "",
-                                                                      None, p.glossary, 1),
-                                 units=1, project_id=p.id, job_id=c.job_id)
+            try:
+                opts = run_connector(llm, "shorten", lambda: llm.shorten(s.translation, budget, p.dub_lang, "shorten", spks[s.speaker_id].notes if s.speaker_id in spks else "",
+                                                                          None, p.glossary, 1),
+                                     units=1, project_id=p.id, job_id=c.job_id)
+            except (TransientError, PermanentError, ValueError) as exc:
+                # shortening is a nicety: with the AI service down (for example out of credit) the line keeps its text and is flagged below
+                log.warning("shortening skipped: %s: %s", type(exc).__name__, str(exc)[:160])
+                break
             if opts and strip_tags(opts[0]) and len(opts[0]) < len(s.translation):
                 s.translation = opts[0]
                 est = timing.estimate_ms(s.translation, cps)
