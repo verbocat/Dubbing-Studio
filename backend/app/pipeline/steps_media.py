@@ -8,6 +8,7 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from app.audio import ff
+from app.audio.pitch import median_pitch, profile_from_pitch
 from app.connectors import registry
 from app.connectors.base import (
     PermanentError,
@@ -155,14 +156,25 @@ def describe_speaker(p: Project, tr, label: str, job_id: str | None = None) -> S
         audio = _voice_sample(p, tr.words, label)
     except Exception as exc:  # noqa: BLE001  no audio sample: the profile falls back to the words alone
         log.warning("voice sample skipped for %s: %s", label, exc)
+    prof = SpeakerProfile()
     try:
-        return run_connector(llm, "speaker_profile", lambda: llm.speaker_profile(audio, sample), units=1, project_id=p.id, job_id=job_id)
+        prof = run_connector(llm, "speaker_profile", lambda: llm.speaker_profile(audio, sample), units=1, project_id=p.id, job_id=job_id)
     except (PermanentError, TransientError) as exc:  # the profile only guides the voice choice: never stop the dub for it
         log.warning("speaker profile skipped for %s: %s", label, exc)
-        return SpeakerProfile()
+    try:
+        if audio and not (prof.gender and prof.age):
+            # the AI helper could not (or only partly) judge this voice: fall back to the pitch of the voice itself,
+            # so the voice is never chosen blind (a child must not end up with a grown man's voice)
+            g, a = profile_from_pitch(median_pitch(audio))
+            if g or a:
+                log.info("speaker %s judged from voice pitch: %s %s", label, g or "?", a or "?")
+                prof = SpeakerProfile(gender=prof.gender or g, age=prof.age or a, tone=prof.tone)
+    except Exception as exc:  # noqa: BLE001  a failed guess must never stop the dub
+        log.warning("pitch fallback skipped for %s: %s", label, exc)
     finally:
         if audio:
             Path(audio).unlink(missing_ok=True)
+    return prof
 
 
 def run_speakers(db: Session, c: Ctx) -> dict:
@@ -188,9 +200,16 @@ def run_speakers(db: Session, c: Ctx) -> dict:
         fresh.append(spk)
         db.add(Track(project_id=p.id, name=spk.name, type="main_character", color=spk.color, order=i))
     db.flush()
+    # a speaker who was cast blind earlier (no gender or age known, e.g. the AI helper was down) is judged again
+    blind = [s for s in existing.values() if not s.voice_locked and not s.gender and not s.age]
+    for s in blind:
+        prof = describe_speaker(p, tr, s.label, c.job_id)
+        if prof.gender or prof.age:
+            s.gender, s.age, s.notes = prof.gender, prof.age, prof.tone or s.notes
     # cast new speakers together, and re-cast any whose voice belongs to a service that is no longer switched on
     stale = [s for s in existing.values() if not s.voice_locked and not (s.voice_id and (v := db.get(Voice, s.voice_id)) and vsvc.usable(v))]
-    cast = vmatch.auto_assign(db, p, fresh + stale)
+    again = [s for s in blind if (s.gender or s.age) and s not in stale]
+    cast = vmatch.auto_assign(db, p, fresh + stale + again)
     for r in cast:
         log.info("voice for %s: %s (%s)", r["name"], (r["voice"] or {}).get("name"), "; ".join(r["reasons"]))
     db.flush()

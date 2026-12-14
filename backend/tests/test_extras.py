@@ -442,3 +442,61 @@ def test_ai_service_out_of_credit_never_stops_the_dub(client, tmp_path, monkeypa
     st = client.get(f"/api/dub/v2/projects/{pid}/steps").json()
     assert calls["shorten"] >= 1, calls
     assert st["state"] in ("exported", "qc_blocked"), st["state"]  # the run reached the end instead of stopping at step 8
+
+
+def _tone(path, f0, seconds=3.0):
+    import numpy as np
+    import soundfile as sf
+
+    t = np.arange(int(16000 * seconds)) / 16000
+    x = sum(np.sin(2 * np.pi * f0 * k * t) / k for k in range(1, 8)) * (0.6 + 0.4 * np.sin(2 * np.pi * 3 * t) ** 2)
+    sf.write(str(path), (x / np.abs(x).max() * 0.5).astype("float32"), 16000)
+    return str(path)
+
+
+def test_voice_pitch_tells_a_child_from_a_man():
+    import tempfile
+    from pathlib import Path
+
+    from app.audio.pitch import median_pitch, profile_from_pitch
+
+    with tempfile.TemporaryDirectory() as d:
+        man = profile_from_pitch(median_pitch(_tone(Path(d) / "m.wav", 120)))
+        woman = profile_from_pitch(median_pitch(_tone(Path(d) / "w.wav", 190)))
+        child = profile_from_pitch(median_pitch(_tone(Path(d) / "c.wav", 330)))
+    assert man == ("male", "adult"), man
+    assert woman == ("female", "adult"), woman
+    assert child == ("", "child"), child
+    assert profile_from_pitch(None) == ("", "")
+
+
+def test_speaker_is_judged_from_the_voice_when_the_ai_helper_is_down(client, tmp_path, monkeypatch):  # noqa: F811
+    from app.connectors.base import PermanentError
+    from app.connectors.fakes import FakeLLM
+    from app.db.base import session_scope
+    from app.models import Speaker
+    from app.pipeline import steps_media
+
+    def no_credit(self, *a, **k):
+        raise PermanentError("Google rejected the request (402): credits are depleted.")
+
+    monkeypatch.setattr(FakeLLM, "speaker_profile", no_credit)
+    clip = _tone(tmp_path / "spk.wav", 330)
+    monkeypatch.setattr(steps_media, "_voice_sample", lambda *a, **k: clip)
+    monkeypatch.setattr(steps_media, "median_pitch", lambda path: 330.0)
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    with session_scope() as s:
+        spk = s.query(Speaker).filter_by(project_id=pid).all()
+        assert spk and all(x.age == "child" for x in spk), [(x.gender, x.age) for x in spk]
+    # a speaker that was cast blind earlier is judged again on the next run
+    with session_scope() as s:
+        for x in s.query(Speaker).filter_by(project_id=pid):
+            x.gender, x.age, x.notes = "", "", ""
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={"from_step": "speakers", "force": True})
+    drain()
+    with session_scope() as s:
+        assert all(x.age == "child" for x in s.query(Speaker).filter_by(project_id=pid).all())

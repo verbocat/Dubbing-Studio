@@ -37,6 +37,12 @@ function Subtitle({ cues }: { cues: Cue[] }) {
   )
 }
 
+/** A refreshed link to the same file differs only by its signature. */
+const sameFile0 = (a: MediaUrls, b: MediaUrls) => {
+  const key = (u: MediaUrls) => (u.video ?? u.original_audio)?.split('?')[0]
+  return key(a) === key(b)
+}
+
 export default function Player() {
   const ctl = useStudio()
   const engine = useEngine()
@@ -62,13 +68,15 @@ export default function Player() {
         setUrls((old) => {
           const v = video.current
           // swapping the video link mid-playback must keep position and play state
-          if (!first && v && (u.video ?? u.original_audio) && (old.video ?? old.original_audio) !== (u.video ?? u.original_audio)) {
+          // a refreshed link to the SAME file differs only by its signature: while playing, keep the current one
+          if (!first && v && (u.video ?? u.original_audio) && (old.video ?? old.original_audio) !== (u.video ?? u.original_audio) && !(sameFile0(old, u) && !v.paused)) {
             const t = v.currentTime
             const was = !v.paused
             v.src = (u.video ?? u.original_audio)!
             v.currentTime = t
             if (was) void v.play().catch(() => {})
           }
+          if (!first && v && !v.paused && sameFile0(old, u)) return { ...u, video: old.video, original_audio: old.original_audio }
           return u
         })
         engine.setUrls(u)

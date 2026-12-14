@@ -66,10 +66,13 @@ def score(v: Voice, *, gender: str, age: str, tone: str, lang: str, taken: set[s
                 pts += 30
                 why.append("sounds childlike")
             if text_words & MATURE_WORDS:
-                pts -= 30
+                pts -= 45
                 why.append("sounds too grown-up")
             if have is not None:
                 pts -= 12 * abs(have - 1)
+            if g not in GENDERS and v.gender == "female":  # gender unknown (judged from pitch only): a lighter voice is the safer fit
+                pts += 35
+                why.append("a lighter voice suits a child")
         elif have is not None:
             d = abs(want - have)
             pts += 20 - 12 * d

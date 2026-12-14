@@ -19,6 +19,10 @@ interface TrackNode {
  * - Monitor "dub": each line's audio is decoded in a window around the playhead and scheduled on the shared AudioContext.
  * - Monitor "mix": the rendered mix file, kept in sync with the clock.
  */
+/** The mix file is nudged by speed up to this far apart from the video, and jumped only beyond the second limit. */
+const MIX_NUDGE_S = 0.08
+const MIX_RESYNC_S = 0.6
+
 export class Engine {
   media: HTMLVideoElement | null = null
   private mixEl: HTMLAudioElement | null = null
@@ -270,8 +274,21 @@ export class Engine {
     }
     const el = this.mixEl
     const t = this.time
-    if (force || Math.abs(el.currentTime - t) > 0.15) el.currentTime = t
-    el.playbackRate = this.rate > 0 ? this.rate : 1
+    const base = this.rate > 0 ? this.rate : 1
+    const drift = el.currentTime - t
+    if (force) {
+      el.currentTime = t
+      el.playbackRate = base
+    } else if (!el.seeking && Math.abs(drift) > MIX_RESYNC_S) {
+      // far off (a stall, a long buffer): jump once. Small gaps are never fixed by seeking, because every
+      // seek stalls the element for a moment, which looks like a new gap and starts a stutter loop.
+      el.currentTime = t
+      el.playbackRate = base
+    } else if (!el.seeking && base === 1 && Math.abs(drift) > MIX_NUDGE_S) {
+      el.playbackRate = 1 - Math.max(-0.05, Math.min(0.05, drift * 0.25)) // ahead: slow a little; behind: catch up
+    } else {
+      el.playbackRate = base
+    }
     if (this.playing && this.rate > 0) void el.play().catch(() => {})
     else el.pause()
   }
