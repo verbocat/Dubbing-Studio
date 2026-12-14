@@ -94,6 +94,8 @@ interface HistoryEntry {
   before: PatchFields
   after: PatchFields
   ts: number
+  /** a split or a merge: undoing a split merges the two lines again, undoing a merge splits them where they met */
+  op?: { kind: 'split' | 'merge'; at: number }
 }
 
 export const sortSegs = (a: Segment[]) => [...a].sort((x, y) => x.start - y.start || x.end - y.end)
@@ -426,6 +428,7 @@ export class StudioController {
   undo = () => {
     const e = this.undoStack.pop()
     if (!e) return
+    if (e.op) return void this.runOp(e, 'undo')
     this.redoStack.push(e)
     this.queuePatch(e.segId, e.before, { noHistory: true })
     this.syncUndo()
@@ -433,8 +436,19 @@ export class StudioController {
   redo = () => {
     const e = this.redoStack.pop()
     if (!e) return
+    if (e.op) return void this.runOp(e, 'redo')
     this.undoStack.push(e)
     this.queuePatch(e.segId, e.after, { noHistory: true })
+    this.syncUndo()
+  }
+  /** Undo or redo a split / merge on the server. The entry only changes sides once the server has done it. */
+  private async runOp(e: HistoryEntry, dir: 'undo' | 'redo') {
+    const op = e.op!
+    const doSplit = (op.kind === 'split') !== (dir === 'undo') // undoing a split is a merge, undoing a merge is a split
+    const msg = dir === 'undo' ? (op.kind === 'split' ? 'Split undone: the lines are one again.' : 'Merge undone: the line is split again.') : (op.kind === 'split' ? 'Line split again.' : 'Lines merged again.')
+    const ok = doSplit ? await this.splitAt(e.segId, op.at, false, msg) : await this.mergeNext(e.segId, false, msg)
+    const [done, back] = dir === 'undo' ? [this.redoStack, this.undoStack] : [this.undoStack, this.redoStack]
+    ;(ok ? done : back).push(e)
     this.syncUndo()
   }
 
@@ -448,23 +462,36 @@ export class StudioController {
     }
   }
 
-  async splitAt(id: string, at: number) {
+  /** `record` false is used by undo / redo themselves, so they do not add history of their own. */
+  async splitAt(id: string, at: number, record = true, msg = 'Line split.'): Promise<boolean> {
     await this.flushNow()
     const r = await this.post<{ items: Segment[] }>(`/segments/${id}/split`, { at })
-    if (r) {
-      this.replaceSegments(r.items)
-      this.selectOnly(r.items[1]?.id ?? id)
-      toast.success('Line split.')
+    if (!r) return false
+    this.replaceSegments(r.items)
+    this.selectOnly(r.items[1]?.id ?? id)
+    if (record) {
+      this.undoStack.push({ segId: id, before: {}, after: {}, ts: Date.now(), op: { kind: 'split', at } })
+      this.redoStack = []
+      this.syncUndo()
     }
+    toast.success(msg)
+    return true
   }
-  async mergeNext(id: string) {
+  async mergeNext(id: string, record = true, msg = 'Lines merged.'): Promise<boolean> {
     await this.flushNow()
+    const first = this.seg(id)
+    const later = first && sortSegs(this.s.segments).find((x) => x.id !== id && x.speaker_id === first.speaker_id && x.kind === first.kind && x.start >= first.start)
     const r = await this.post<Segment>(`/segments/${id}/merge`)
-    if (r) {
-      this.refreshSegments()
-      this.selectOnly(r.id)
-      toast.success('Lines merged.')
+    if (!r) return false
+    this.refreshSegments()
+    this.selectOnly(r.id)
+    if (record && later) {
+      this.undoStack.push({ segId: id, before: {}, after: {}, ts: Date.now(), op: { kind: 'merge', at: later.start } })
+      this.redoStack = []
+      this.syncUndo()
     }
+    toast.success(msg)
+    return true
   }
   async deleteSelected() {
     const segs = this.selectedSegs()

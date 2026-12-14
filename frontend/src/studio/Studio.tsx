@@ -27,6 +27,7 @@ export default function Studio() {
   const narrow = useMedia('(max-width: 1000px)')
   const [pane, setPane] = useState<'list' | 'player' | 'inspector'>('list')
   const abIdx = useRef(0)
+  const shownError = useRef('')
 
   useEffect(() => {
     engine.revive()
@@ -55,10 +56,36 @@ export default function Studio() {
       window.dispatchEvent(new Event('studio-media-changed'))
     } else if (e.type === 'step' && e.data.status === 'done') ctl.refreshSegments()
     else if (e.type === 'error') {
+      shownError.current = String(e.data.message ?? '')
       toast.error(String(e.data.message ?? 'A background job failed.'))
       ctl.refreshSegments()
     }
   })
+
+  // "Generating voice" must never outlive the job: a missed event, or a job that failed (for example the
+  // spending limit), would leave the counter up for ever. While it is up, ask the server what is really running.
+  const running = useSel(ctl.store, (s) => s.jobsRunning) > 0
+  useEffect(() => {
+    if (!running) return
+    const ac = new AbortController()
+    const t = setInterval(async () => {
+      try {
+        const r = await api.get<{ items: { status: string; error: string }[] }>(`/projects/${ctl.pid}/jobs`, { signal: ac.signal, quiet: true })
+        if (r.items.some((j) => j.status === 'queued' || j.status === 'running')) return
+        ctl.set({ jobsRunning: 0 })
+        ctl.refreshSegments()
+        window.dispatchEvent(new Event('studio-media-changed'))
+        const last = r.items[0]
+        if (last?.status === 'failed' && last.error && last.error !== shownError.current) toast.error(`Voice generation stopped: ${last.error}`)
+      } catch {
+        /* try again on the next tick */
+      }
+    }, 3000)
+    return () => {
+      clearInterval(t)
+      ac.abort()
+    }
+  }, [ctl, running])
 
   const loaded = useSel(ctl.store, (s) => s.loaded)
   const project = useSel(ctl.store, (s) => s.project)
