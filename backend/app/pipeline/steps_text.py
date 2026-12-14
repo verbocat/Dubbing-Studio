@@ -67,7 +67,7 @@ def _adapt(db: Session, c: Ctx, p: Project, llm, segs: list[Segment], todo: list
         try:
             got = run_connector(llm, "adapt_dialogue", lambda: llm.adapt_dialogue(lines, p.source_lang, p.dub_lang, p.glossary or []),
                                 cache_key=content_hash("adapt1", c.chain, llm.name, lines, p.dub_lang),
-                                units=sum(len(x["literal"]) for x in lines), project_id=p.id, job_id=c.job_id,
+                                units=1, project_id=p.id, job_id=c.job_id,  # the AI helper is priced per call, not per character
                                 encode=lambda r: json.dumps(r, ensure_ascii=False).encode(), decode=lambda b: json.loads(b.decode()))
         except (TransientError, PermanentError, ValueError) as exc:
             log.warning("natural rewrite skipped: %s: %s", type(exc).__name__, exc)

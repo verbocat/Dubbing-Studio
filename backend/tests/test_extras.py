@@ -500,3 +500,26 @@ def test_speaker_is_judged_from_the_voice_when_the_ai_helper_is_down(client, tmp
     drain()
     with session_scope() as s:
         assert all(x.age == "child" for x in s.query(Speaker).filter_by(project_id=pid).all())
+
+
+def test_the_ai_rewrite_is_priced_per_call_not_per_character(client, tmp_path, monkeypatch):  # noqa: F811
+    """The AI helper's rate is per call. Counting characters once made one rewrite look like $1.5 and ate the project budget."""
+    from app.connectors import base
+    from app.connectors.fakes import FakeLLM
+
+    seen = []
+    real = base.run_connector
+
+    def spy(conn, op, fn, **kw):
+        if op == "adapt_dialogue":
+            seen.append(kw.get("units"))
+        return real(conn, op, fn, **kw)
+
+    monkeypatch.setattr("app.pipeline.steps_text.run_connector", spy)
+    monkeypatch.setattr(FakeLLM, "adapt_dialogue", lambda self, lines, *a, **k: {x["id"]: x["literal"] for x in lines})
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    assert seen and all(u == 1 for u in seen), seen
