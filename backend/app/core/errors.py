@@ -31,6 +31,18 @@ def install_handlers(app: FastAPI) -> None:
     async def _api(_: Request, exc: ApiError):
         return JSONResponse({"detail": exc.detail, "code": exc.code}, status_code=exc.status)
 
+    from app.connectors.base import PermanentError, TransientError
+
+    @app.exception_handler(PermanentError)
+    async def _service_refused(_: Request, exc: PermanentError):
+        # a connected service (voices, AI, translation...) said no: tell the user what it said instead of a blank "server error"
+        return JSONResponse({"detail": f"The connected service refused this: {str(exc)[:220] or 'no reason given'}", "code": "service_refused"}, status_code=502)
+
+    @app.exception_handler(TransientError)
+    async def _service_busy(_: Request, exc: TransientError):
+        return JSONResponse({"detail": f"The connected service is busy or not reachable ({str(exc)[:160] or 'no reason given'}). Try again in a moment.",
+                             "code": "service_unavailable"}, status_code=503)
+
     from fastapi.exceptions import RequestValidationError
 
     @app.exception_handler(RequestValidationError)

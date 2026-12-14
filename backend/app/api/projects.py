@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 from pathlib import Path
 
@@ -36,6 +37,8 @@ from app.services import voices as vsvc
 from app.services.common import audit, notify
 from app.services.languages import registry as lang_registry
 from app.storage.local import free_disk_ok, get_storage, sign_url
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(tags=["projects"])
 MODES = ("ai_only", "ai_plus_linguist", "full_linguist")
@@ -457,9 +460,12 @@ def auto_voices(body: dict, a: Access = Depends(get_access), db: Session = Depen
         for s in speakers:
             if (s.settings or {}).get("profile", {}).get("source") == "manual":
                 continue  # the user set this one by hand: never overwrite it
-            prof = describe_speaker(a.project, tr, s.label)
-            if prof.gender or prof.age or prof.tone:
-                store_profile(s, prof)
+            try:
+                prof = describe_speaker(a.project, tr, s.label)
+                if prof.gender or prof.age or prof.tone:
+                    store_profile(s, prof)
+            except Exception as exc:  # noqa: BLE001  one speaker that cannot be re-judged keeps what is known and never blocks the casting
+                log.warning("could not re-judge %s: %s", s.label, exc)
         db.flush()
     library_found = vmatch.search_library(db, a.project, speakers) if include_library else 0
     res = vmatch.auto_assign(db, a.project, speakers, include_library=include_library, reset_lines=bool(body.get("reset_lines")),

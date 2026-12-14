@@ -11,10 +11,8 @@ from app.audio import ff
 from app.audio.pitch import median_pitch, profile_from_pitch
 from app.connectors import registry
 from app.connectors.base import (
-    PermanentError,
     SpeakerProfile,
     TranscriptResult,
-    TransientError,
     content_hash,
     run_connector,
 )
@@ -223,7 +221,7 @@ def describe_speaker(p: Project, tr, label: str, job_id: str | None = None) -> S
         prof = run_connector(llm, "speaker_profile", lambda: llm.speaker_profile(audio, sample, context, clips), units=1, project_id=p.id, job_id=job_id)
         if (prof.gender or prof.age) and not prof.confidence:
             prof.confidence = 0.6  # the AI did not say how sure it is
-    except (PermanentError, TransientError) as exc:  # the profile only guides the voice choice: never stop the dub for it
+    except Exception as exc:  # noqa: BLE001  the profile only guides the voice choice: never stop the dub (or the casting) for it
         log.warning("speaker profile skipped for %s: %s", label, exc)
     try:
         if audio and not (prof.gender and prof.age):

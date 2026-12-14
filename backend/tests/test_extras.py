@@ -667,3 +667,23 @@ def test_ai_help_drops_copies_and_wrong_direction_and_explains_when_nothing_is_l
     calls.clear()
     r = client.post(f"{base}/{seg['id']}/script/suggest", json={"mode": "rephrase"}).json()
     assert r["options"] == [] and r["message"]  # a clear reason, never a silent nothing
+
+
+def test_a_service_failure_shows_its_reason_not_a_blank_server_error(client, tmp_path, monkeypatch):  # noqa: F811
+    from app.connectors.base import PermanentError, TransientError
+    from app.services import voices as vsvc
+
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    sp = client.get(f"/api/dub/v2/projects/{pid}/speakers").json()["items"][0]
+    other = next(v for v in client.get("/api/dub/v2/voices").json()["items"] if v["id"] != sp["voice_id"])
+    for err, status, code in ((PermanentError("voice limit reached (400)"), 502, "service_refused"), (TransientError("timeout"), 503, "service_unavailable")):
+        def boom(db, v, user_id=None, e=err):
+            raise e
+
+        monkeypatch.setattr(vsvc, "ensure_in_account", boom)
+        r = client.patch(f"/api/dub/v2/projects/{pid}/speakers/{sp['id']}", json={"voice_id": other["id"]})
+        assert r.status_code == status and r.json()["code"] == code and r.json()["detail"], r.text
