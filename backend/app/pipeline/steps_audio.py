@@ -137,7 +137,10 @@ def run_voice(db: Session, c: Ctx, draft: bool = False) -> dict:
         tsvc.calibrate(v, s.translation, a.duration_ms)
         if s.status == "needs_review" and (s.status_reason or "").startswith(("voice generation failed", "no voice assigned", "voice '")):
             s.status, s.status_reason = "approved", ""  # the problem that blocked this line is gone
+        if p.mode == "ai_only" and s.status in ("in_review", "translated"):
+            s.status, s.status_reason = "approved", ""  # AI only has no review step: a line with fresh voice is simply done
         if s.status == "approved":
+            s.approved_revision = s.revision  # the approval covers the text this voice was just made from
             transition(s, "audio_rendered", "system")
         generated += 1
         db.commit()  # short write transactions: worker threads log their connector calls concurrently

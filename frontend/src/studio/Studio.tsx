@@ -320,6 +320,7 @@ export default function Studio() {
       'app.find': () => ctl.set({ findOpen: 'find' }),
       'app.replace': () => ctl.set({ findOpen: 'replace' }),
       'app.escape': () => {
+        if (ctl.s.mergePick) return ctl.cancelMerge()
         if (engine.looping) engine.loopSegment(null)
         ctl.clearSelection()
       },

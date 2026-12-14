@@ -523,3 +523,58 @@ def test_the_ai_rewrite_is_priced_per_call_not_per_character(client, tmp_path, m
     client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
     drain()
     assert seen and all(u == 1 for u in seen), seen
+
+
+def test_join_two_chosen_lines_with_speaker_and_distance_checks(client, tmp_path):  # noqa: F811
+    from app.db.base import session_scope
+    from app.models import Segment
+
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    base = f"/api/dub/v2/projects/{pid}/segments"
+    items = client.get(base).json()["items"]
+    by_spk: dict = {}
+    for it in items:
+        by_spk.setdefault(it["speaker_id"], []).append(it)
+    two = next(v for v in by_spk.values() if len(v) >= 2)
+    other = next(v for k, v in by_spk.items() if v is not two)[0]
+    # different speakers: refused
+    r = client.post(f"{base}/merge-pair", json={"first": two[0]["id"], "second": other["id"]})
+    assert r.status_code == 422 and r.json()["code"] == "different_speakers", r.text
+    # the same line twice: refused
+    assert client.post(f"{base}/merge-pair", json={"first": two[0]["id"], "second": two[0]["id"]}).status_code == 422
+    # far apart: asks first, then joins when forced
+    with session_scope() as s:
+        late = s.get(Segment, two[1]["id"])
+        late.start_ms, late.end_ms = int(two[0]["end"] * 1000) + 7000, int(two[0]["end"] * 1000) + 9000
+    r = client.post(f"{base}/merge-pair", json={"first": two[1]["id"], "second": two[0]["id"]})  # order of the two picks does not matter
+    assert r.status_code == 409 and r.json()["code"] == "far_apart", r.text
+    r = client.post(f"{base}/merge-pair", json={"first": two[1]["id"], "second": two[0]["id"], "force": True})
+    assert r.status_code == 200, r.text
+    joined = r.json()
+    assert joined["id"] == two[0]["id"] and joined["end"] > two[0]["end"] + 6, joined  # the earlier line keeps its id and now spans both
+    assert two[0]["translation"] in joined["translation"] and two[1]["translation"] in joined["translation"]
+    assert joined["audio_stale"] is True
+    assert len(client.get(base).json()["items"]) == len(items) - 1
+
+
+def test_a_regenerated_line_is_no_longer_marked_changed_since_approval(client, tmp_path):  # noqa: F811
+    from app.db.base import session_scope
+    from app.models import Segment
+
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    sid = client.get(f"/api/dub/v2/projects/{pid}/segments").json()["items"][0]["id"]
+    with session_scope() as s:  # an old approval that the text has moved on from
+        seg = s.get(Segment, sid)
+        seg.approved_revision, seg.revision, seg.status, seg.audio_stale = 1, 3, "approved", True
+    client.post(f"/api/dub/v2/projects/{pid}/segments/{sid}/regenerate")
+    drain()
+    it = next(x for x in client.get(f"/api/dub/v2/projects/{pid}/segments").json()["items"] if x["id"] == sid)
+    assert it["audio_stale"] is False and it["changed_since_approval"] is False, it

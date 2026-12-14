@@ -1,14 +1,15 @@
 import { memo, useEffect, useMemo, useRef } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { AlertTriangle, AudioLines, Lock, MessageSquareWarning, RefreshCw, Search, Split } from 'lucide-react'
+import { AlertTriangle, Lock, MessageSquareWarning, RefreshCw, Search, Split } from 'lucide-react'
 import { useSel } from '../lib/store'
 import type { Segment } from '../lib/types'
 import { FitMeter, SegStatusBadge } from '../components/ui'
 import { tc } from '../lib/format'
 import { NO_FILTERS, filterSegments, useStudio } from './store'
 import { useEngine } from './ctx'
+import { MergeBar, MergeButton } from './merge'
 
-const ROW_H = 104
+const ROW_H = 112
 
 interface RowProps {
   seg: Segment
@@ -27,25 +28,24 @@ const Row = memo(function Row({ seg, color, selected, active, onPick, top }: Row
       aria-selected={selected}
       data-seg={seg.id}
       onClick={(e) => onPick(e, seg)}
-      className={`absolute left-0 right-0 cursor-pointer border-b border-s3 px-3 py-2 ${selected ? 'bg-s4' : active ? 'bg-s3' : 'hover:bg-s2'}`}
+      className={`absolute left-0 right-0 cursor-pointer overflow-hidden border-b border-s3 px-3 py-2 ${selected ? 'bg-s4' : active ? 'bg-s3' : 'hover:bg-s2'}`}
       style={{ top, height: ROW_H, borderLeft: `3px solid ${selected ? 'var(--kt-accent)' : active ? 'var(--kt-accent-soft)' : 'transparent'}` }}
     >
-      <div className="mb-1 flex items-center gap-2 text-xs">
-        <span className="inline-flex max-w-[110px] items-center gap-1 rounded-full bg-s3 px-2 py-0.5 font-medium" style={{ border: `1px solid ${color}` }}>
+      <div className="mb-1 flex items-center gap-2 whitespace-nowrap text-xs">
+        <span className="inline-flex max-w-[96px] shrink-0 items-center gap-1 rounded-full bg-s3 px-2 py-0.5 font-medium" style={{ border: `1px solid ${color}` }}>
           <span className="size-2 shrink-0 rounded-full" style={{ background: color }} aria-hidden />
           <span className="truncate">{seg.speaker || 'Unknown'}</span>
         </span>
-        <span className="mono text-muted">
+        <span className="mono shrink-0 text-muted">
           {tc(seg.start)} - {tc(seg.end)}
         </span>
-        <span className="ml-auto flex items-center gap-1.5">
+        <span className="ml-auto flex min-w-0 shrink items-center justify-end gap-1.5 overflow-hidden">
           {seg.locked && <Lock size={12} className="text-faint" aria-label="Locked" />}
           {seg.audio_stale && <RefreshCw size={12} className="text-warn" aria-label="Audio is out of date" />}
           {seg.changed_since_approval && <span className="kt-badge warn">changed</span>}
           {seg.suspect_overlap && <Split size={12} className="text-warn" aria-label="Possible overlapping speech" />}
           {seg.status === 'changes_requested' && <MessageSquareWarning size={12} className="text-danger" aria-label="Changes requested" />}
           {warn && <AlertTriangle size={12} className="text-danger" aria-label="Warning" />}
-          {seg.has_audio && !seg.audio_stale && <AudioLines size={12} className="text-success" aria-label="Has voice audio" />}
           <SegStatusBadge status={seg.status} />
         </span>
       </div>
@@ -123,6 +123,7 @@ export default function SegmentList() {
           <button className="kt-btn sm" aria-pressed={filters.stale} onClick={() => setF({ stale: !filters.stale })}>
             Stale audio {stale > 0 && <span className="mono">{stale}</span>}
           </button>
+          <MergeButton />
           <button className="kt-btn sm" aria-pressed={filters.fit === 'redamber'} onClick={() => setF({ fit: filters.fit === 'redamber' ? '' : 'redamber' })} title="Lines whose voice does not fit the slot (amber or red)">
             Red / amber fit
           </button>
@@ -148,6 +149,7 @@ export default function SegmentList() {
             </button>
           )}
         </div>
+        <MergeBar />
         <div className="text-xs text-faint" aria-live="polite">
           {visible.length} of {segments.length} lines{selected.size > 1 ? `, ${selected.size} selected` : ''}
         </div>

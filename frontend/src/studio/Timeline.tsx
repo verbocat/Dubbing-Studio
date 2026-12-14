@@ -8,6 +8,7 @@ import { tc } from '../lib/format'
 import { useTheme } from '../state/theme'
 import { useStudio } from './store'
 import { useEngine } from './ctx'
+import { MergeBar, MergeButton } from './merge'
 import { RULER_H, allowedWindow, buildLayout, niceStep, snapTime, type Clip } from './timelineMath'
 
 type Peaks = { peaks: number[]; duration: number } | null
@@ -33,6 +34,7 @@ export default function Timeline() {
   const snap = useSel(ctl.store, (s) => s.snap)
   const follow = useSel(ctl.store, (s) => s.follow)
   const tool = useSel(ctl.store, (s) => s.tool)
+  const mergeOn = useSel(ctl.store, (s) => !!s.mergePick)
   const inT = useSel(ctl.store, (s) => s.inT)
   const outT = useSel(ctl.store, (s) => s.outT)
   const markers = useSel(ctl.store, (s) => s.markers)
@@ -433,6 +435,10 @@ export default function Timeline() {
       return
     }
     const seg = h.clip.seg
+    if (ctl.s.mergePick) {
+      ctl.pickForMerge(seg.id)
+      return
+    }
     if (ctl.s.tool === 'razor') {
       void ctl.splitAt(seg.id, xt(x))
       return
@@ -584,6 +590,7 @@ export default function Timeline() {
         <Button size="sm" icon aria-label="Razor tool: click a line to split it" aria-pressed={tool === 'razor'} onClick={() => ctl.set({ tool: tool === 'razor' ? 'select' : 'razor' })}>
           <Scissors size={14} />
         </Button>
+        <MergeButton icon />
         <span className="mx-1 h-4 w-px bg-s5" />
         <Button size="sm" icon aria-label="Snapping" action="view.snap" aria-pressed={snap} onClick={() => ctl.set({ snap: !snap })}>
           <Magnet size={14} />
@@ -601,7 +608,13 @@ export default function Timeline() {
         <Button size="sm" icon aria-label="Zoom to fit project" action="view.zoom_fit" onClick={() => ctl.bus.dispatchEvent(new CustomEvent('zoom-fit'))}>
           <Maximize2 size={14} />
         </Button>
-        <span className="ml-2 text-xs text-faint">Drag a line to move it, drag its edges to trim. Hatched lines may hide overlapping speech.</span>
+        {mergeOn ? (
+          <div className="ml-2 min-w-0 flex-1">
+            <MergeBar />
+          </div>
+        ) : (
+          <span className="ml-2 text-xs text-faint">Drag a line to move it, drag its edges to trim. Hatched lines may hide overlapping speech.</span>
+        )}
       </div>
       <div className="flex min-h-0 flex-1 overflow-y-auto">
         <div className="sticky left-0 z-10 w-36 shrink-0 border-r border-s4 bg-s1" aria-label="Lanes">

@@ -3,6 +3,7 @@ import { api, isAbort, ApiError } from '../lib/api'
 import { Store, Ticker } from '../lib/store'
 import { deletePending, listPending, putPending } from '../lib/idb'
 import { toast, promptText, confirm } from '../state/ui'
+import { tc } from '../lib/format'
 import type { Page, Project, Segment, Speaker, Track } from '../lib/types'
 
 export type Monitor = 'original' | 'dub' | 'mix'
@@ -53,6 +54,8 @@ export interface StudioState {
   canRedo: boolean
   focusReq: { what: 'text' | 'tags' | 'comment' | 'request'; n: number } | null
   loop: boolean
+  /** "Merge lines" mode: waiting for the user to click two lines (`first` is set after the first click) */
+  mergePick: { first: string | null } | null
 }
 
 export const initialState = (): StudioState => ({
@@ -83,11 +86,13 @@ export const initialState = (): StudioState => ({
   canRedo: false,
   focusReq: null,
   loop: false,
+  mergePick: null,
 })
 
 export type PatchFields = Partial<Pick<Segment, 'translation' | 'start' | 'end' | 'speaker_id' | 'track_id' | 'kind' | 'speed' | 'gain_db' | 'fx' | 'voice_override_id' | 'delivery' | 'cut_off_ms'>>
 const PATCH_KEYS: (keyof PatchFields)[] = ['translation', 'start', 'end', 'speaker_id', 'track_id', 'kind', 'speed', 'gain_db', 'fx', 'voice_override_id', 'delivery', 'cut_off_ms']
 const MIN_LEN = 0.1
+const FAR_APART_S = 5
 
 interface HistoryEntry {
   segId: string
@@ -95,7 +100,7 @@ interface HistoryEntry {
   after: PatchFields
   ts: number
   /** a split or a merge: undoing a split merges the two lines again, undoing a merge splits them where they met */
-  op?: { kind: 'split' | 'merge'; at: number }
+  op?: { kind: 'split' | 'merge'; at: number; /** the earlier line's end before a join, put back when the join is undone */ firstEnd?: number }
 }
 
 export const sortSegs = (a: Segment[]) => [...a].sort((x, y) => x.start - y.start || x.end - y.end)
@@ -279,15 +284,18 @@ export class StudioController {
 
   /* ------------------------------------------------ selection */
   selectOnly(id: string | null) {
+    if (id && this.s.mergePick) return this.pickForMerge(id)
     this.set({ selected: new Set(id ? [id] : []), primary: id })
   }
   toggleSelect(id: string) {
+    if (this.s.mergePick) return this.pickForMerge(id)
     const sel = new Set(this.s.selected)
     if (sel.has(id)) sel.delete(id)
     else sel.add(id)
     this.set({ selected: sel, primary: sel.has(id) ? id : ([...sel].pop() ?? null) })
   }
   rangeSelect(id: string, visible: Segment[]) {
+    if (this.s.mergePick) return this.pickForMerge(id)
     const a = visible.findIndex((x) => x.id === (this.s.primary ?? id))
     const b = visible.findIndex((x) => x.id === id)
     if (a < 0 || b < 0) return this.selectOnly(id)
@@ -447,6 +455,10 @@ export class StudioController {
     const doSplit = (op.kind === 'split') !== (dir === 'undo') // undoing a split is a merge, undoing a merge is a split
     const msg = dir === 'undo' ? (op.kind === 'split' ? 'Split undone: the lines are one again.' : 'Merge undone: the line is split again.') : (op.kind === 'split' ? 'Line split again.' : 'Lines merged again.')
     const ok = doSplit ? await this.splitAt(e.segId, op.at, false, msg) : await this.mergeNext(e.segId, false, msg)
+    if (ok && doSplit && dir === 'undo' && op.firstEnd !== undefined) {
+      // a join of far-apart lines is undone by a split at the later line's start; the earlier line must end where it used to
+      this.queuePatch(e.segId, { end: op.firstEnd } as PatchFields, { noHistory: true, immediate: true })
+    }
     const [done, back] = dir === 'undo' ? [this.redoStack, this.undoStack] : [this.undoStack, this.redoStack]
     ;(ok ? done : back).push(e)
     this.syncUndo()
@@ -491,6 +503,61 @@ export class StudioController {
       this.syncUndo()
     }
     toast.success(msg)
+    return true
+  }
+  /* ------------------------------------------------ merge two chosen lines */
+  startMerge() {
+    this.set({ mergePick: { first: null }, tool: 'select' })
+  }
+  cancelMerge() {
+    if (this.s.mergePick) this.set({ mergePick: null })
+  }
+  pickForMerge(id: string) {
+    const m = this.s.mergePick
+    if (!m) return
+    if (!m.first) return this.set({ mergePick: { first: id }, selected: new Set([id]), primary: id })
+    if (m.first === id) return void toast.info('That is the first line. Click a different line to join with it.')
+    this.set({ mergePick: null, selected: new Set([m.first, id]), primary: id })
+    void this.mergePair(m.first, id)
+  }
+  /** Join two lines the user chose. Different speakers are refused; lines far apart need a yes. */
+  async mergePair(aId: string, bId: string): Promise<boolean> {
+    await this.flushNow()
+    const a = this.seg(aId)
+    const b = this.seg(bId)
+    if (!a || !b) return false
+    if (a.speaker_id !== b.speaker_id) {
+      await confirm({
+        title: 'These lines cannot be joined',
+        body: `${a.speaker || 'Unknown'} and ${b.speaker || 'Unknown'} are two different speakers, and two different voices cannot become one line. Pick two lines from the same speaker.`,
+        confirmLabel: 'OK',
+      })
+      return false
+    }
+    if (a.kind !== b.kind) {
+      await confirm({ title: 'These lines cannot be joined', body: 'One is a spoken line and the other is a sound. Pick two spoken lines.', confirmLabel: 'OK' })
+      return false
+    }
+    const [x, y] = a.start <= b.start ? [a, b] : [b, a]
+    const gap = y.start - x.end
+    let force = false
+    if (gap > FAR_APART_S) {
+      const ok = await confirm({
+        title: 'These lines are far apart',
+        body: `There are ${gap.toFixed(1)} seconds between them. The joined line will run from ${tc(x.start)} to ${tc(Math.max(x.end, y.end))}. Join them anyway?`,
+        confirmLabel: 'Join anyway',
+      })
+      if (!ok) return false
+      force = true
+    }
+    const r = await this.post<Segment>('/segments/merge-pair', { first: x.id, second: y.id, force })
+    if (!r) return false
+    this.refreshSegments()
+    this.set({ selected: new Set([r.id]), primary: r.id })
+    this.undoStack.push({ segId: r.id, before: {}, after: {}, ts: Date.now(), op: { kind: 'merge', at: y.start, firstEnd: x.end } })
+    this.redoStack = []
+    this.syncUndo()
+    toast.success('Lines joined. Press Regenerate to make one voice for the joined line.')
     return true
   }
   async deleteSelected() {

@@ -7,7 +7,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, File, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from app.api.deps import page_out, rate_limit
 from app.audio import ff
@@ -46,6 +46,17 @@ def fit_info(seg: Segment, voice: Voice | None, lang: str) -> dict:
             "rate": f.get("rate", 1.0), "tempo": f.get("tempo", 1.0), "overrun_ms": f.get("overrun_ms", 0), "extend_ms": f.get("extend_ms", 0), "cps": round(cps, 1)}
 
 
+def _ai_only(seg: Segment) -> bool:
+    """AI only has no approval step, so "changed since approval" never applies there."""
+    db = object_session(seg)
+    if db is None:
+        return False
+    cache = db.info.setdefault("ai_only_projects", {})
+    if seg.project_id not in cache:
+        cache[seg.project_id] = db.query(Project.mode).filter_by(id=seg.project_id).scalar() == "ai_only"
+    return cache[seg.project_id]
+
+
 def seg_out(seg: Segment, spk: dict[str, Speaker] | None = None, voices: dict[str, Voice] | None = None, lang: str = "hi") -> dict:
     sp = (spk or {}).get(seg.speaker_id)
     v = (voices or {}).get(seg.voice_override_id or (sp.voice_id if sp else None))
@@ -56,7 +67,7 @@ def seg_out(seg: Segment, spk: dict[str, Speaker] | None = None, voices: dict[st
         "status_reason": seg.status_reason, "revision": seg.revision, "delivery": seg.delivery or {}, "voice_override_id": seg.voice_override_id,
         "speed": seg.speed, "gain_db": seg.gain_db, "fx": fxm.clean(seg.fx), "fade_in_ms": seg.fade_in_ms or 0, "fade_out_ms": seg.fade_out_ms or 0, "overlap_group_id": seg.overlap_group_id, "suspect_overlap": seg.suspect_overlap,
         "cut_off_ms": seg.cut_off_ms, "audio_stale": seg.audio_stale, "active_audio_id": seg.active_audio_id, "has_audio": bool(seg.active_audio_id),
-        "approved_revision": seg.approved_revision, "changed_since_approval": bool(seg.approved_revision and seg.approved_revision != seg.revision),
+        "approved_revision": seg.approved_revision, "changed_since_approval": bool(seg.approved_revision and seg.approved_revision != seg.revision) and not _ai_only(seg),
         "locked": seg.locked, "lock_user_id": seg.lock_user_id if seg.lock_expires and seg.lock_expires > now() else None,
         "assigned_to": seg.assigned_to, "confidence": seg.confidence, "fit": fit_info(seg, v, lang),
         "extra_translations": seg.extra_translations or {},
@@ -457,6 +468,10 @@ def split(sid: str, body: dict, a: Access = Depends(get_access), db: Session = D
     s.words = left_w
     s.revision += 1
     sm.on_edit(s, {"end_ms", "translation"}, a.role)
+    if a.project.mode == "ai_only":  # AI only has no review step: both halves only wait for their new voice
+        for half in (s, new):
+            if half.translation.strip():
+                half.status, half.status_reason, half.approved_revision = "approved", "", half.revision
     db.add(new)
     db.flush()
     for i, x in enumerate(db.query(Segment).filter_by(project_id=s.project_id).order_by(Segment.start_ms, Segment.end_ms)):
@@ -464,6 +479,25 @@ def split(sid: str, body: dict, a: Access = Depends(get_access), db: Session = D
     db.add(SegmentRevision(segment_id=s.id, revision=s.revision, user_id=a.user.id, before={}, after={"split_at": at}, reason="split"))
     spk, voices = ctx(db, a.project)
     return {"items": [seg_out(s, spk, voices, a.project.dub_lang), seg_out(new, spk, voices, a.project.dub_lang)]}
+
+
+def _join(db: Session, a: Access, s: Segment, nxt: Segment) -> dict:
+    """Join `nxt` (the later line) into `s` (the earlier one). The earlier line keeps its id; the audio has to be made again."""
+    s.end_ms = max(s.end_ms, nxt.end_ms)
+    s.text = f"{s.text} {nxt.text}".strip()
+    s.translation = f"{s.translation} {nxt.translation}".strip()
+    s.words = (s.words or []) + (nxt.words or [])
+    s.revision += 1
+    sm.on_edit(s, {"end_ms", "translation"}, a.role)
+    if a.project.mode == "ai_only" and s.translation.strip():  # AI only has no review step: the joined line only waits for its new voice
+        s.status, s.status_reason, s.approved_revision = "approved", "", s.revision
+    db.add(SegmentRevision(segment_id=s.id, revision=s.revision, user_id=a.user.id, before={}, after={"merged": nxt.id}, reason="merge"))
+    db.delete(nxt)
+    db.flush()
+    for i, x in enumerate(db.query(Segment).filter_by(project_id=s.project_id).order_by(Segment.start_ms, Segment.end_ms)):
+        x.idx = i
+    spk, voices = ctx(db, a.project)
+    return seg_out(s, spk, voices, a.project.dub_lang)
 
 
 @router.post("/projects/{project_id}/segments/{sid}/merge")
@@ -474,19 +508,29 @@ def merge(sid: str, a: Access = Depends(get_access), db: Session = Depends(get_d
                                    Segment.speaker_id == s.speaker_id, Segment.kind == s.kind).order_by(Segment.start_ms).first()
     if not nxt:
         raise ApiError(422, "There is no later line from the same speaker to merge with.", "nothing_to_merge")
-    s.end_ms = max(s.end_ms, nxt.end_ms)
-    s.text = f"{s.text} {nxt.text}".strip()
-    s.translation = f"{s.translation} {nxt.translation}".strip()
-    s.words = (s.words or []) + (nxt.words or [])
-    s.revision += 1
-    sm.on_edit(s, {"end_ms", "translation"}, a.role)
-    db.add(SegmentRevision(segment_id=s.id, revision=s.revision, user_id=a.user.id, before={}, after={"merged": nxt.id}, reason="merge"))
-    db.delete(nxt)
-    db.flush()
-    for i, x in enumerate(db.query(Segment).filter_by(project_id=s.project_id).order_by(Segment.start_ms, Segment.end_ms)):
-        x.idx = i
-    spk, voices = ctx(db, a.project)
-    return seg_out(s, spk, voices, a.project.dub_lang)
+    return _join(db, a, s, nxt)
+
+
+FAR_APART_MS = 5000
+
+
+@router.post("/projects/{project_id}/segments/merge-pair")
+def merge_pair(body: dict, a: Access = Depends(get_access), db: Session = Depends(get_db)):
+    """Join any two lines the user picked. Different speakers are refused; lines more than 5 s apart need `force`."""
+    x, y = load_seg(db, a, str(body.get("first", ""))), load_seg(db, a, str(body.get("second", "")))
+    if x.id == y.id:
+        raise ApiError(422, "Pick two different lines.", "bad_merge")
+    can_write(a, x)
+    can_write(a, y)
+    s, nxt = sorted((x, y), key=lambda z: (z.start_ms, z.end_ms))
+    if s.speaker_id != nxt.speaker_id:
+        raise ApiError(422, "These two lines are spoken by different speakers, so their voices cannot be joined.", "different_speakers")
+    if s.kind != nxt.kind:
+        raise ApiError(422, "A spoken line and a sound line cannot be joined.", "different_kinds")
+    gap = nxt.start_ms - s.end_ms
+    if gap > FAR_APART_MS and not body.get("force"):
+        raise ApiError(409, f"These lines are {gap / 1000:.1f} seconds apart. Join them anyway?", "far_apart")
+    return _join(db, a, s, nxt)
 
 
 # ----------------------------------------------------------------------------- audio: regenerate, upload, takes
