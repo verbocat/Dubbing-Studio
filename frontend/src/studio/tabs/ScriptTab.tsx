@@ -86,6 +86,7 @@ export default function ScriptTab() {
   const [paste, setPaste] = useState('')
   const [pv, setPv] = useState<PasteOut | null>(null)
   const [opts, setOpts] = useState<Option[]>([])
+  const [aiNote, setAiNote] = useState<{ msg: string; nowMs: number } | null>(null)
   const [ai, setAi] = useState<string | null>(null)
   const text = seg?.translation ?? ''
   const dText = useDebouncedValue(text, 350)
@@ -109,6 +110,7 @@ export default function ScriptTab() {
   useEffect(() => {
     setPv(null)
     setOpts([])
+    setAiNote(null)
     setPaste('')
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seg?.id])
@@ -148,9 +150,24 @@ export default function ScriptTab() {
   }
   const suggest = async (mode: 'shorten' | 'lengthen' | 'rephrase') => {
     setAi(mode)
-    const r = await api.post<{ options: Option[] }>(`/projects/${ctl.pid}/segments/${seg.id}/script/suggest`, { mode }).catch(() => null)
+    setOpts([])
+    setAiNote(null)
+    const r = await api.post<{ options: Option[]; message: string; now_ms: number }>(`/projects/${ctl.pid}/segments/${seg.id}/script/suggest`, { mode }).catch(() => null)
     setAi(null)
-    if (r) setOpts(r.options)
+    if (!r) return
+    setOpts(r.options)
+    setAiNote({ msg: r.message, nowMs: r.now_ms })
+  }
+  /** Use one of the AI's options right away: no hidden preview, the new line is in the box at once. */
+  const applyOption = async (o: Option, regenerate: boolean) => {
+    await ctl.flushNow()
+    const r = await api.post<Segment>(`/projects/${ctl.pid}/segments/${seg.id}/script/apply`, { text: o.text, revision: seg.revision, regenerate }).catch(() => null)
+    if (!r) return
+    ctl.replaceSegment(r)
+    setOpts([])
+    setAiNote(null)
+    if (regenerate) ctl.set((s) => ({ jobsRunning: s.jobsRunning + 1 }))
+    toast.success(regenerate ? 'Line replaced. Generating the new voice.' : 'Line replaced. The voice is out of date until you regenerate.')
   }
   const plainLen = text.replace(/\[[^\]]*\]/g, '').length
   const words = text.replace(/\[[^\]]*\]/g, '').split(/\s+/).filter(Boolean).length
@@ -243,6 +260,17 @@ export default function ScriptTab() {
             </Button>
           ))}
         </div>
+        {ai && <div className="mt-2 text-xs text-muted" role="status">The AI is writing options for this line...</div>}
+        {aiNote?.msg && !ai && (
+          <div className="mt-2 rounded-r2 bg-s2 p-2 text-xs text-muted" role="status">
+            {aiNote.msg}
+          </div>
+        )}
+        {opts.length > 0 && (
+          <div className="mt-2 text-xs text-muted">
+            Now about {secs(aiNote?.nowMs ?? 0)}, the slot is {secs(seg.end * 1000 - seg.start * 1000)}. Pick one to use it.
+          </div>
+        )}
         {opts.length > 0 && (
           <ul className="m-0 mt-2 list-none space-y-1.5 p-0" aria-label="Suggestions">
             {opts.map((o, i) => (
@@ -255,15 +283,14 @@ export default function ScriptTab() {
                     about {secs(o.est_ms)} ({o.band})
                   </div>
                 </div>
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    setPaste(o.text)
-                    void preview(o.text)
-                  }}
-                >
-                  Review
-                </Button>
+                <div className="flex shrink-0 flex-col gap-1">
+                  <Button size="sm" onClick={() => void applyOption(o, false)}>
+                    Use this
+                  </Button>
+                  <Button size="sm" variant="primary" onClick={() => void applyOption(o, true)}>
+                    Use and regenerate
+                  </Button>
+                </div>
               </li>
             ))}
           </ul>

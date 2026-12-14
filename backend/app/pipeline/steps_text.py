@@ -40,8 +40,9 @@ def h_translate(db, c: Ctx) -> str:
     p = db.get(Project, c.project_id)
     tr = registry.get("translation")
     texts = [(s.id, s.text, s.translation if s.revision > 1 else "") for s in _segs(db, p.id)]
+    who = sorted((x.id, x.gender or "", x.age or "") for x in db.query(Speaker).filter_by(project_id=p.id))
     return content_hash("translate", c.chain, texts, p.dub_lang, p.subtitle_langs, p.glossary, tr.name, p.mode,
-                        registry.get("llm").name, _natural(p), "adapt1")
+                        registry.get("llm").name, _natural(p), "adapt1", who)
 
 
 def _natural(p: Project) -> bool:
@@ -112,6 +113,9 @@ def run_translate(db: Session, c: Ctx) -> dict:
                 s.status, s.status_reason = "needs_review", "translation came back empty"
         c.progress(0.5 * (i + len(chunk)) / max(len(todo), 1), "Translating")
     adapted = _adapt(db, c, p, llm, segs, todo, spk, L) if todo and _natural(p) else 0
+    for sp in spk.values():  # remember who the lines were written for: a later change of gender shows "translate again"
+        if any(s.speaker_id == sp.id for s in todo):
+            sp.settings = {**(sp.settings or {}), "translated_with": {"gender": sp.gender or "", "age": sp.age or ""}}
     # extra subtitle languages (text only)
     for lang in p.subtitle_langs or []:
         if lang == p.dub_lang:

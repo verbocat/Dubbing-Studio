@@ -129,6 +129,10 @@ export interface Speaker {
   settings: Record<string, any>
   voice_match?: { auto: boolean; score: number; reasons: string[]; voice: string } | null
   consent: boolean | null
+  /** how sure the app is about gender and age, and what told it */
+  profile?: { confidence: number; evidence: string; source: 'ai' | 'pitch' | 'manual'; needs_confirmation: boolean } | null
+  /** the lines were written for a different gender than the one set now */
+  retranslate_needed?: boolean
 }
 export interface Track {
   id: string

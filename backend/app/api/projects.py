@@ -390,6 +390,8 @@ def speaker_out(s: Speaker, db: Session) -> dict:
     return {"id": s.id, "label": s.label, "name": s.name, "gender": s.gender, "age": s.age, "notes": s.notes, "color": s.color,
             "voice_id": s.voice_id, "voice": {"id": v.id, "name": v.name, "provider": v.provider, "source": v.source} if v else None,
             "voice_locked": s.voice_locked, "settings": s.settings, "voice_match": (s.settings or {}).get("voice_match"),
+            "profile": (s.settings or {}).get("profile"),
+            "retranslate_needed": bool((s.settings or {}).get("translated_with") and (s.settings or {})["translated_with"].get("gender", "") != (s.gender or "")),
             "consent": bool(v and v.consent_id) if v else None}
 
 
@@ -407,6 +409,8 @@ def patch_speaker(sid: str, body: dict, a: Access = Depends(get_access), db: Ses
     for k in ("name", "gender", "age", "notes", "color", "settings", "voice_locked"):
         if k in body:
             setattr(s, k, body[k])
+    if "gender" in body or "age" in body:  # the user knows best: this is final and never needs confirming again
+        s.settings = {**(s.settings or {}), "profile": {"confidence": 1.0, "evidence": "set by you", "source": "manual", "needs_confirmation": False}}
     if "voice_id" in body and body["voice_id"] != s.voice_id:
         if s.voice_locked and not body.get("unlock"):
             raise ApiError(409, "This speaker's voice is locked. Unlock it first.", "voice_locked")
@@ -418,40 +422,52 @@ def patch_speaker(sid: str, body: dict, a: Access = Depends(get_access), db: Ses
     return speaker_out(s, db)
 
 
+@router.post("/projects/{project_id}/speakers/{sid}/retranslate")
+def retranslate_speaker(sid: str, a: Access = Depends(get_access), db: Session = Depends(get_db)):
+    """Write this speaker's lines again, now that their gender is right. Their current Hindi text is replaced."""
+    a.require_manage()
+    s = db.get(Speaker, sid)
+    if not s or s.project_id != a.project.id:
+        raise ApiError(404, "That speaker was not found.", "not_found")
+    n = db.query(Segment).filter_by(speaker_id=s.id, kind="dialogue").update(
+        {"translation": "", "status": "draft", "status_reason": "", "audio_stale": True, "active_audio_id": None}, synchronize_session=False)
+    if not n:
+        raise ApiError(422, "This speaker has no lines to translate.", "no_lines")
+    audit(db, a.user.id, "speaker.retranslate", a.project.id, s.id, lines=n)
+    db.flush()
+    j = get_queue().enqueue(db, a.project.id, {"from_step": "translate", "force": True}, a.user.id)
+    return {"job_id": j.id, "lines": n}
+
+
 @router.post("/projects/{project_id}/speakers/auto-voices")
 def auto_voices(body: dict, a: Access = Depends(get_access), db: Session = Depends(get_db)):
     """Cast every speaker with the best-fitting voice (gender, age, accent, tone; no two speakers share a voice).
     dry_run=true only shows the choice. include_library also searches the voice library (a chosen voice is then added to the account)."""
     a.require_manage()
-    from app.connectors.base import PermanentError, TransientError
     from app.services import voice_match as vmatch
 
     speakers = db.query(Speaker).filter_by(project_id=a.project.id).order_by(Speaker.label).all()
     if body.get("speaker_ids"):
         speakers = [s for s in speakers if s.id in body["speaker_ids"]]
-    include_library = bool(body.get("include_library"))
+    include_library = bool(body.get("include_library", vmatch.wants_library(a.project)))
     if body.get("redetect") and not body.get("dry_run"):  # listen to each speaker again before casting
-        from app.pipeline.steps_media import _load_transcript, describe_speaker
+        from app.pipeline.steps_media import _load_transcript, describe_speaker, store_profile
 
         tr = _load_transcript(db, a.project.id)
         for s in speakers:
+            if (s.settings or {}).get("profile", {}).get("source") == "manual":
+                continue  # the user set this one by hand: never overwrite it
             prof = describe_speaker(a.project, tr, s.label)
             if prof.gender or prof.age or prof.tone:
-                s.gender, s.age, s.notes = prof.gender or s.gender, prof.age or s.age, prof.tone or s.notes
+                store_profile(s, prof)
         db.flush()
-    if include_library:
-        try:
-            for g in sorted({s.gender for s in speakers if s.gender}):
-                vsvc.sync_catalog(db, a.project.dub_lang, {"library": True, "gender": g})
-            db.flush()
-        except (PermanentError, TransientError) as e:
-            raise ApiError(502, f"The voice library could not be searched: {str(e)[:160]}", "voice_library_failed") from e
+    library_found = vmatch.search_library(db, a.project, speakers) if include_library else 0
     res = vmatch.auto_assign(db, a.project, speakers, include_library=include_library, reset_lines=bool(body.get("reset_lines")),
                              dry_run=bool(body.get("dry_run")))
     if not body.get("dry_run"):
         audit(db, a.user.id, "speaker.auto_voices", a.project.id, None, count=len(res))
         db.flush()
-    return {"items": res, "dry_run": bool(body.get("dry_run")),
+    return {"items": res, "dry_run": bool(body.get("dry_run")), "library_found": library_found,
             "stale": db.query(Segment).filter_by(project_id=a.project.id, audio_stale=True).count()}
 
 

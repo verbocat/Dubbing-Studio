@@ -12,6 +12,10 @@ from app.models.core import now
 
 def upsert(db: Session, vi: VoiceInfo, *, in_account: bool = True, source: str = "library", owner: str | None = None) -> Voice:
     v = db.query(Voice).filter_by(provider=vi.provider, provider_voice_id=vi.provider_voice_id).one_or_none()
+    if not v and "/" in vi.provider_voice_id:  # a library voice that was already added now lives in the account under its own id
+        added = db.query(Voice).filter_by(provider=vi.provider, provider_voice_id=vi.provider_voice_id.split("/", 1)[1], in_account=True).one_or_none()
+        if added:
+            return added
     if not v:
         v = Voice(provider=vi.provider, provider_voice_id=vi.provider_voice_id, name=vi.name, source=source)
         db.add(v)

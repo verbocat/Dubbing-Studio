@@ -145,20 +145,84 @@ def _voice_sample(p: Project, words: list, label: str, max_s: float = 20.0) -> s
     return str(out)
 
 
+def _runs(words: list, label: str) -> list[list[int]]:
+    """This speaker's talking runs as [start_ms, end_ms], longest first."""
+    runs: list[list[int]] = []
+    for w in sorted((w for w in words if w.speaker == label), key=lambda w: w.start_ms):
+        if runs and w.start_ms - runs[-1][1] < 400:
+            runs[-1][1] = max(runs[-1][1], w.end_ms)
+        else:
+            runs.append([w.start_ms, w.end_ms])
+    runs.sort(key=lambda r: r[0] - r[1])
+    return runs
+
+
+def _speaker_clips(p: Project, words: list, label: str, max_clips: int = 2, max_s: float = 6.0) -> list[str]:
+    """Small, low-quality video clips (with sound) of this speaker talking, so the AI can SEE who is speaking: a cartoon boy is
+    obvious on screen even when a child's voice is not. Empty when the file has no picture."""
+    from sqlalchemy.orm import object_session
+
+    if not (p.settings or {}).get("has_video", True):
+        return []
+    db = object_session(p)
+    asset = db.get(MediaAsset, p.media_asset_id) if db and p.media_asset_id else None
+    if not asset:
+        return []
+    src = str(get_storage().path(asset.storage_key))
+    out: list[str] = []
+    for n, (a, b) in enumerate(_runs(words, label)):
+        if len(out) >= max_clips or (b - a) < 1200:
+            continue
+        dest = get_settings().tmp_dir / f"clip_{p.id}_{label}_{n}.mp4"
+        try:
+            ff.ffmpeg(["-ss", f"{max(0, a - 150) / 1000:.2f}", "-t", f"{min(b - a + 150, int(max_s * 1000)) / 1000:.2f}", "-i", src,
+                       "-vf", "scale=-2:320,fps=6", "-c:v", "libx264", "-crf", "34", "-preset", "veryfast", "-c:a", "aac", "-ac", "1",
+                       "-ar", "16000", "-b:a", "32k", str(dest)], timeout=120)
+            if dest.exists() and dest.stat().st_size > 0:
+                out.append(str(dest))
+        except Exception as exc:  # noqa: BLE001  no picture is fine: the voice and the words still tell a lot
+            log.warning("video clip skipped for %s: %s", label, exc)
+    return out
+
+
+def _dialogue_context(words: list, limit: int = 3000) -> str:
+    """The conversation as 'speaker_0: text' lines: how the others address someone (names, he/she) settles gender."""
+    lines: list[str] = []
+    cur, buf = None, []
+    for w in sorted(words, key=lambda w: w.start_ms):
+        if w.speaker != cur and buf:
+            lines.append(f"{cur}: {' '.join(buf)}")
+            buf = []
+        cur = w.speaker
+        buf.append(w.text)
+    if buf:
+        lines.append(f"{cur}: {' '.join(buf)}")
+    text = "\n".join(lines)
+    return text[:limit]
+
+
 def describe_speaker(p: Project, tr, label: str, job_id: str | None = None) -> SpeakerProfile:
-    """Gender, age group and tone of one speaker, judged from a sample of their own voice plus what they say."""
+    """Gender, age group and tone of one speaker: the AI hears the voice, SEES the speaker and reads the whole conversation
+    (a child's gender is hard to hear). It says how sure it is, and an unsure answer is flagged for the user to confirm."""
     sample = " ".join(w.text for w in tr.words if w.speaker == label)[:300]
     if not sample:
         return SpeakerProfile()
     llm = registry.get("llm")
-    audio = None
+    audio, clips = None, []
     try:
         audio = _voice_sample(p, tr.words, label)
     except Exception as exc:  # noqa: BLE001  no audio sample: the profile falls back to the words alone
         log.warning("voice sample skipped for %s: %s", label, exc)
+    try:
+        clips = _speaker_clips(p, tr.words, label)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("video clips skipped for %s: %s", label, exc)
+    context = _dialogue_context(tr.words).replace(label + ":", f"{label} (the speaker to describe):")
     prof = SpeakerProfile()
     try:
-        prof = run_connector(llm, "speaker_profile", lambda: llm.speaker_profile(audio, sample), units=1, project_id=p.id, job_id=job_id)
+        prof = run_connector(llm, "speaker_profile", lambda: llm.speaker_profile(audio, sample, context, clips), units=1, project_id=p.id, job_id=job_id)
+        if (prof.gender or prof.age) and not prof.confidence:
+            prof.confidence = 0.6  # the AI did not say how sure it is
     except (PermanentError, TransientError) as exc:  # the profile only guides the voice choice: never stop the dub for it
         log.warning("speaker profile skipped for %s: %s", label, exc)
     try:
@@ -168,13 +232,24 @@ def describe_speaker(p: Project, tr, label: str, job_id: str | None = None) -> S
             g, a = profile_from_pitch(median_pitch(audio))
             if g or a:
                 log.info("speaker %s judged from voice pitch: %s %s", label, g or "?", a or "?")
-                prof = SpeakerProfile(gender=prof.gender or g, age=prof.age or a, tone=prof.tone)
+                prof = SpeakerProfile(gender=prof.gender or g, age=prof.age or a, tone=prof.tone, confidence=min(prof.confidence or 0.4, 0.4),
+                                      evidence=prof.evidence or "judged from the pitch of the voice only", source="pitch")
     except Exception as exc:  # noqa: BLE001  a failed guess must never stop the dub
         log.warning("pitch fallback skipped for %s: %s", label, exc)
     finally:
-        if audio:
-            Path(audio).unlink(missing_ok=True)
+        for f in [audio, *clips]:
+            if f:
+                Path(f).unlink(missing_ok=True)
     return prof
+
+
+def store_profile(s: Speaker, prof: SpeakerProfile) -> None:
+    """Save what was judged, how sure it was, and whether the user should confirm it."""
+    s.gender, s.age = prof.gender or s.gender, prof.age or s.age
+    s.notes = prof.tone or s.notes
+    unsure = (not prof.gender) or prof.confidence < 0.75 or prof.source == "pitch"
+    s.settings = {**(s.settings or {}), "profile": {"confidence": round(prof.confidence, 2), "evidence": prof.evidence,
+                                                    "source": prof.source or "ai", "needs_confirmation": bool(unsure)}}
 
 
 def run_speakers(db: Session, c: Ctx) -> dict:
@@ -193,8 +268,8 @@ def run_speakers(db: Session, c: Ctx) -> dict:
         if lab in existing:
             continue
         prof = describe_speaker(p, tr, lab, c.job_id)
-        spk = Speaker(project_id=p.id, label=lab, name=f"Speaker {i + 1}", gender=prof.gender, age=prof.age,
-                      notes=prof.tone, color=PALETTE[i % len(PALETTE)])
+        spk = Speaker(project_id=p.id, label=lab, name=f"Speaker {i + 1}", color=PALETTE[i % len(PALETTE)])
+        store_profile(spk, prof)
         db.add(spk)
         db.flush()
         fresh.append(spk)
@@ -205,11 +280,15 @@ def run_speakers(db: Session, c: Ctx) -> dict:
     for s in blind:
         prof = describe_speaker(p, tr, s.label, c.job_id)
         if prof.gender or prof.age:
-            s.gender, s.age, s.notes = prof.gender, prof.age, prof.tone or s.notes
+            store_profile(s, prof)
     # cast new speakers together, and re-cast any whose voice belongs to a service that is no longer switched on
     stale = [s for s in existing.values() if not s.voice_locked and not (s.voice_id and (v := db.get(Voice, s.voice_id)) and vsvc.usable(v))]
     again = [s for s in blind if (s.gender or s.age) and s not in stale]
-    cast = vmatch.auto_assign(db, p, fresh + stale + again)
+    todo = fresh + stale + again
+    lib = vmatch.wants_library(p) and bool(todo)
+    if lib:
+        vmatch.search_library(db, p, todo)  # native voices for the target language; only a voice that is really chosen is added
+    cast = vmatch.auto_assign(db, p, todo, include_library=lib)
     for r in cast:
         log.info("voice for %s: %s (%s)", r["name"], (r["voice"] or {}).get("name"), "; ".join(r["reasons"]))
     db.flush()

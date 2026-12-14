@@ -162,7 +162,7 @@ class FakeTranslation(_Fake, TranslationConnector):
 class FakeLLM(_Fake, LLMConnector):
     name = "fake"
 
-    def shorten(self, text, target_chars, language, mode="shorten", tone="", context=None, glossary=None, n=1):
+    def shorten(self, text, target_chars, language, mode="shorten", tone="", context=None, glossary=None, n=1, hint=""):
         self._faults()
         text = strip_tags(text)
         outs = []
@@ -193,8 +193,8 @@ class FakeLLM(_Fake, LLMConnector):
         return BackTranslation(back_text=source if not bad else "", fidelity=0.35 if bad else 0.95,
                                issues=["meaning lost"] if bad else [])
 
-    def speaker_profile(self, audio_path, sample_text) -> SpeakerProfile:
-        return SpeakerProfile(gender="female" if _h(sample_text) % 2 else "male", age="adult", tone="warm")
+    def speaker_profile(self, audio_path, sample_text, context="", clips=None) -> SpeakerProfile:
+        return SpeakerProfile(gender="female" if _h(sample_text) % 2 else "male", age="adult", tone="warm", confidence=0.9, source="ai")
 
     def transcribe_overlap(self, audio_path, speakers):
         return {s: f"(line {i + 1})" for i, s in enumerate(speakers)}

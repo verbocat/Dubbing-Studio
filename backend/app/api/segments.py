@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import func, or_
+from sqlalchemy import or_
 from sqlalchemy.orm import Session, object_session
 
 from app.api.deps import page_out, rate_limit
@@ -26,6 +26,7 @@ from app.pipeline import timing
 from app.services import delivery as dsvc
 from app.services import status as sm
 from app.services import tts as tsvc
+from app.services import voices as vsvc
 from app.services.common import audit, notify, pkey
 from app.services.languages import get_language
 from app.storage.local import get_storage, sign_url
@@ -198,6 +199,7 @@ def apply_edit(db: Session, a: Access, s: Segment, body: dict, reason: str = "")
             v = db.get(Voice, body["voice_override_id"])
             if not v:
                 raise ApiError(422, "That voice was not found.", "bad_voice")
+            vsvc.ensure_in_account(db, v, a.user.id)  # a library voice must be in the account before it can speak
         s.voice_override_id = body["voice_override_id"] or None
         ch.add("voice_override_id")
     if "delivery" in body:
@@ -710,26 +712,66 @@ def paste_apply(sid: str, body: dict, a: Access = Depends(get_access), db: Sessi
     return {**seg_out(s, spk, voices, a.project.dub_lang), **out}
 
 
+def _norm(t: str) -> str:
+    return " ".join(strip_tags(t).replace("।", " ").replace(".", " ").replace(",", " ").replace("!", " ").replace("?", " ").split()).lower()
+
+
 @router.post("/projects/{project_id}/segments/{sid}/script/suggest", dependencies=[Depends(rate_limit("ai_help", 30))])
 def ai_suggest(sid: str, body: dict, a: Access = Depends(get_access), db: Session = Depends(get_db)):
-    """Shorten / lengthen / rephrase options. Never applied automatically."""
+    """Shorten / lengthen / rephrase options. Never applied automatically. Options that repeat the line, repeat each other or go the
+    wrong way (a longer 'shorten') are dropped and the AI is asked once more; if nothing useful remains the reply says why."""
     s = load_seg(db, a, sid)
     can_write(a, s)
     mode = body.get("mode", "shorten")
     if mode not in ("shorten", "lengthen", "rephrase"):
         raise ApiError(422, "Mode must be shorten, lengthen or rephrase.", "bad_mode")
+    if not s.translation.strip():
+        raise ApiError(422, "This line has no translation yet.", "no_text")
     spk, voices = ctx(db, a.project)
     sp = spk.get(s.speaker_id)
     v = voices.get(s.voice_override_id or (sp.voice_id if sp else None))
     cps = tsvc.cps_for(v, a.project.dub_lang)
     budget = timing.budget_chars(s.dur_ms, cps)
-    neighbours = [x.translation for x in db.query(Segment).filter(Segment.project_id == s.project_id, Segment.id != s.id)
-                  .order_by(func.abs(Segment.start_ms - s.start_ms)).limit(4)]
+    cur_ms = timing.estimate_ms(s.translation, cps)
+    ordered = db.query(Segment).filter(Segment.project_id == s.project_id, Segment.kind == "dialogue").order_by(Segment.start_ms).all()
+    k = next((i for i, x in enumerate(ordered) if x.id == s.id), 0)
+    around = [f"{(spk[x.speaker_id].name if x.speaker_id in spk else '?')}: {x.translation}" for x in ordered[max(0, k - 2):k + 3] if x.id != s.id and x.translation]
+    who = ", ".join(x for x in [(sp.name if sp else ""), (sp.gender if sp else ""), (sp.age if sp else ""), (sp.notes if sp else "")] if x)
+    emo = (s.delivery or {}).get("emotion") if isinstance(s.delivery, dict) else ""
+    scene = f"{who}{'; says it ' + emo if emo and emo != 'neutral' else ''}"
+    hint = (f"The voice has {s.dur_ms / 1000:.1f} seconds for this line (about {budget} characters at {cps:.0f} characters a second); "
+            f"it now needs about {cur_ms / 1000:.1f} seconds.")
     llm = registry.get("llm")
-    opts = run_connector(llm, "shorten", lambda: llm.shorten(s.translation, budget, a.project.dub_lang, mode, sp.notes if sp else "", neighbours,
-                                                             a.project.glossary, 3), units=1, project_id=a.project.id)
-    return {"options": [{"text": o, "est_ms": timing.estimate_ms(o, cps), "band": timing.band(timing.estimate_ms(o, cps), s.dur_ms)} for o in opts],
-            "slot_ms": s.dur_ms}
+
+    def good(o: str) -> bool:
+        n, c = _norm(o), _norm(s.translation)
+        est = timing.estimate_ms(o, cps)
+        if not n or n == c:
+            return False
+        if mode == "shorten" and est >= cur_ms:
+            return False
+        if mode == "lengthen" and est <= cur_ms:
+            return False
+        return True
+
+    kept: list[str] = []
+    for attempt in range(2):
+        extra = "" if attempt == 0 else " Your last answer only repeated the line or went the wrong way. Be bolder and give clearly different wording."
+        got = run_connector(llm, "shorten", lambda: llm.shorten(s.translation, budget, a.project.dub_lang, mode, scene, around,
+                                                                a.project.glossary, 3, hint + extra), units=1, project_id=a.project.id)
+        for o in got:
+            if good(o) and all(_norm(o) != _norm(x) for x in kept):
+                kept.append(o)
+        if kept:
+            break
+    kept.sort(key=lambda o: abs(timing.estimate_ms(o, cps) - (s.dur_ms if mode != "rephrase" else cur_ms)))
+    out = [{"text": o, "est_ms": timing.estimate_ms(o, cps), "band": timing.band(timing.estimate_ms(o, cps), s.dur_ms)} for o in kept[:3]]
+    msg = ""
+    if not out:
+        words = len(strip_tags(s.translation).split())
+        msg = ("This line is already very short, so there is little to cut. Try Rephrase." if mode == "shorten" and words <= 3
+               else "The AI could not find clearly better wording for this line. Try another button, or edit the line by hand.")
+    return {"options": out, "slot_ms": s.dur_ms, "now_ms": cur_ms, "message": msg}
 
 
 @router.post("/projects/{project_id}/segments/{sid}/delivery/suggest", dependencies=[Depends(rate_limit("ai_help", 30))])

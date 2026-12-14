@@ -9,6 +9,7 @@ import { confirm, toast } from '../state/ui'
 import { useAuth } from '../state/auth'
 import { runAction } from '../keyboard/dispatcher'
 import { useAiOnly, useMyVoices } from './bits'
+import { LibraryVoiceButton } from './libraryVoice'
 import { useStudio } from './store'
 import { BatchActing, BatchTweaks } from './tweaks'
 
@@ -44,6 +45,7 @@ function BatchDialog({ onClose }: { onClose: () => void }) {
   const aiOnly = useAiOnly()
   const [sp, setSp] = useState(speakers[0]?.id ?? '')
   const [voice, setVoice] = useState('')
+  const [picked, setPicked] = useState<{ id: string; name: string } | null>(null)
   const stale = useSel(ctl.store, (s) => s.segments.filter((x) => x.audio_stale && x.translation.trim()).length)
   const done = (msg: string) => (toast.success(msg), ctl.refreshSegments())
   return (
@@ -95,12 +97,19 @@ function BatchDialog({ onClose }: { onClose: () => void }) {
         <select id="b-vo" className="kt-select" value={voice} onChange={(e) => setVoice(e.target.value)}>
           <option value="">Choose a voice</option>
           <option value="__own__">Speaker's own voice (remove line voices)</option>
+          {picked && !voices.some((x) => x.id === picked.id) && <option value={picked.id}>{picked.name} (library)</option>}
           {voices.map((v) => (
             <option key={v.id} value={v.id}>
               {v.name}
             </option>
           ))}
         </select>
+        <LibraryVoiceButton
+          onPick={(v) => {
+            setPicked({ id: v.id, name: v.name })
+            setVoice(v.id)
+          }}
+        />
       </Field>
       <Button
         disabled={!voice}

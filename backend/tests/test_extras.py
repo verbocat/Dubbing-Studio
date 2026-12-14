@@ -578,3 +578,91 @@ def test_a_regenerated_line_is_no_longer_marked_changed_since_approval(client, t
     drain()
     it = next(x for x in client.get(f"/api/dub/v2/projects/{pid}/segments").json()["items"] if x["id"] == sid)
     assert it["audio_stale"] is False and it["changed_since_approval"] is False, it
+
+
+def test_speaker_profile_says_how_sure_it_is_and_unsure_ones_are_flagged():
+    from app.connectors.base import SpeakerProfile
+    from app.models import Speaker
+    from app.pipeline.steps_media import store_profile
+
+    assert SpeakerProfile(gender="Unknown", age="child", confidence="0.4").gender == ""
+    assert SpeakerProfile(confidence="high").confidence == 0.0  # odd answers never crash
+    s = Speaker(project_id="p", label="speaker_1", name="Speaker 2")
+    store_profile(s, SpeakerProfile(gender="female", age="young", confidence=0.95, evidence="the picture shows a girl", source="ai"))
+    assert s.settings["profile"]["needs_confirmation"] is False
+    store_profile(s, SpeakerProfile(gender="female", age="young", confidence=0.4, source="pitch"))
+    assert s.settings["profile"]["needs_confirmation"] is True  # pitch alone cannot tell a boy from a girl
+    store_profile(s, SpeakerProfile(gender="", age="child", confidence=0.9, source="ai"))
+    assert s.gender == "female" and s.settings["profile"]["needs_confirmation"] is True  # an unknown gender is never silently guessed
+
+
+def test_changing_a_speakers_gender_marks_the_translation_and_can_redo_it(client, tmp_path):  # noqa: F811
+    from app.db.base import session_scope
+    from app.models import Segment
+
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    base = f"/api/dub/v2/projects/{pid}"
+    sp = client.get(f"{base}/speakers").json()["items"][0]
+    assert sp["retranslate_needed"] is False and sp["profile"]["source"] == "ai"
+    other = "male" if sp["gender"] == "female" else "female"
+    r = client.patch(f"{base}/speakers/{sp['id']}", json={"gender": other}).json()
+    assert r["gender"] == other and r["profile"]["source"] == "manual" and r["profile"]["needs_confirmation"] is False
+    assert r["retranslate_needed"] is True  # the lines were written for the old gender
+    done = client.post(f"{base}/speakers/{sp['id']}/retranslate")
+    assert done.status_code == 200 and done.json()["lines"] >= 1, done.text
+    drain()
+    with session_scope() as s:
+        lines = s.query(Segment).filter_by(speaker_id=sp["id"], kind="dialogue").all()
+        assert lines and all(x.translation.strip() for x in lines)  # written again
+    assert client.get(f"{base}/speakers").json()["items"][0]["retranslate_needed"] is False
+
+
+def test_emotion_becomes_tags_settings_and_punctuation_for_the_voice():
+    from app.connectors.base import Delivery, TTSRequest
+    from app.connectors.real.elevenlabs import ElevenLabsTTS
+    from app.services import tone
+
+    angry = Delivery(emotion="authoritative", intensity=3, volume="shout")
+    assert tone.tags_for(angry) == ["stern", "shouting"]
+    assert tone.stability(angry, True) == 0.0 and tone.stability(Delivery(emotion="neutral", intensity=1), True) == 0.5
+    assert tone.stability(angry, False) < 0.3 and tone.style(angry) > 0.5
+    assert tone.punctuate("अब कॉपी खोलो।", angry) == "अब कॉपी खोलो!"
+    assert tone.punctuate("ठीक है।", Delivery(emotion="neutral", intensity=1)) == "ठीक है।"  # calm lines are left alone
+    assert tone.tags_for(Delivery(emotion="matter-of-fact", intensity=1)) == []
+    assert tone.tags_for(Delivery(emotion="hesitant", intensity=2, tags=["stuttering", "loud", "authoritative"])) == ["hesitant", "stuttering"]
+    t = ElevenLabsTTS(model="eleven_v3")
+    out = t.adapt_text(TTSRequest(text="अब कॉपी खोलो।", language="hi", voice_id="v", model="eleven_v3", delivery=angry))
+    assert out == "[stern] [shouting] अब कॉपी खोलो!"
+
+
+def test_ai_help_drops_copies_and_wrong_direction_and_explains_when_nothing_is_left(client, tmp_path, monkeypatch):  # noqa: F811
+    from app.connectors.fakes import FakeLLM
+
+    make_user("coord@example.com", "coordinator")
+    login(client, "coord@example.com")
+    pid = new_project(client, tmp_path, "ai_only")
+    client.post(f"/api/dub/v2/projects/{pid}/jobs", json={})
+    drain()
+    base = f"/api/dub/v2/projects/{pid}/segments"
+    seg = max(client.get(base).json()["items"], key=lambda x: len(x["translation"]))
+    text = seg["translation"]
+    calls = []
+
+    def fake(self, t, target, lang, mode="shorten", tone="", context=None, glossary=None, n=1, hint=""):
+        calls.append((mode, hint))
+        return [t, text[: len(text) // 2].strip(), text[: len(text) // 2].strip(), t + " और भी बहुत कुछ"]
+
+    monkeypatch.setattr(FakeLLM, "shorten", fake)
+    r = client.post(f"{base}/{seg['id']}/script/suggest", json={"mode": "shorten"}).json()
+    assert [o["text"] for o in r["options"]] == [text[: len(text) // 2].strip()]  # the copy, the duplicate and the longer one are gone
+    assert r["options"][0]["est_ms"] < r["now_ms"] and r["message"] == "" and "seconds" in calls[0][1]
+    r = client.post(f"{base}/{seg['id']}/script/suggest", json={"mode": "lengthen"}).json()
+    assert [o["text"] for o in r["options"]] == [text + " और भी बहुत कुछ"]
+    monkeypatch.setattr(FakeLLM, "shorten", lambda self, t, *a, **k: [t])  # the AI only ever repeats the line
+    calls.clear()
+    r = client.post(f"{base}/{seg['id']}/script/suggest", json={"mode": "rephrase"}).json()
+    assert r["options"] == [] and r["message"]  # a clear reason, never a silent nothing

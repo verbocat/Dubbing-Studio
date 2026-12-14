@@ -10,6 +10,7 @@ import { useStudio } from '../store'
 import { useEngine } from '../ctx'
 import { Section, WordDiff, num, useAiOnly, useMyVoices, usePrimary } from '../bits'
 import { BatchActing, BatchTweaks, InstantTweaks } from '../tweaks'
+import { LibraryVoiceButton } from '../libraryVoice'
 
 const OWN = '__own__' // clears the line's own voice, so the speaker's voice is used
 
@@ -67,6 +68,7 @@ function Bulk() {
             </option>
           ))}
         </select>
+        <LibraryVoiceButton onPick={(v) => bulk('voice', v.id)} />
       </Field>
       <Field label="Line kind" htmlFor="bulk-kind">
         <select id="bulk-kind" className="kt-select" defaultValue="" onChange={(e) => e.target.value && bulk('kind', e.target.value)}>
@@ -326,6 +328,14 @@ export default function SegmentTab() {
               </option>
             ))}
           </select>
+          <LibraryVoiceButton
+            segmentId={seg.id}
+            current={seg.voice_override_id}
+            onPick={async (v) => {
+              ctl.queuePatch(seg.id, { voice_override_id: v.id }, { immediate: true })
+              await ctl.flushNow()
+            }}
+          />
         </Field>
         <InstantTweaks seg={seg} />
         <Field label={`Speed when the voice is generated ${seg.speed.toFixed(2)}x`} htmlFor="spd" hint="Needs Regenerate. For an instant speed change use Speed in the tweaks above.">

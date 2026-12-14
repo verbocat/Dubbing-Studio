@@ -132,6 +132,10 @@ def preview(vid: str, body: dict, user: CurrentUser = Depends(current_user), db:
         text = text or strip(s.translation)
         delivery = tsvc.delivery_for(s)
     text = (text or SAMPLE_TEXT.get(lang, SAMPLE_TEXT["en"]))[:400]
+    if not v.in_account:  # a library voice: play the service's own free sample, never add it to the account just to listen
+        if v.preview_url:
+            return {"url": v.preview_url, "duration": 0, "text": "", "sample": True}
+        raise ApiError(422, "This library voice has no sample. Choose it to add it to your account, then preview.", "no_sample")
     vsvc.ensure_in_account(db, v, user.id)
     proj = SimpleNamespace(id=pid, dub_lang=lang, settings=settings, pronunciations=pron)
     res = tsvc.synth(proj, text, v, delivery, 1.0)  # type: ignore[arg-type]

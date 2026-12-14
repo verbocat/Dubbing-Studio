@@ -16,7 +16,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func
 
 from app.core.config import get_settings
@@ -109,6 +109,23 @@ class SpeakerProfile(BaseModel):
     gender: str = ""
     age: str = ""
     tone: str = ""
+    confidence: float = 0.0  # how sure the judge is (0 to 1)
+    evidence: str = ""  # one short sentence: what told it (picture, voice, how the others address them...)
+    source: str = ""  # "ai" or "pitch"
+
+    @field_validator("gender", "age", mode="before")
+    @classmethod
+    def _plain(cls, v):
+        v = str(v or "").strip().lower()
+        return "" if v in ("unknown", "unsure", "none", "n/a", "neutral") else v
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _conf(cls, v):
+        try:
+            return max(0.0, min(1.0, float(v)))
+        except (TypeError, ValueError):
+            return 0.0
 
 
 class VoiceCaps(BaseModel):
@@ -197,7 +214,7 @@ class LLMConnector(Connector):
 
     @abstractmethod
     def shorten(self, text: str, target_chars: int, language: str, mode: str = "shorten", tone: str = "",
-                context: list[str] | None = None, glossary: list[dict] | None = None, n: int = 1) -> list[str]: ...
+                context: list[str] | None = None, glossary: list[dict] | None = None, n: int = 1, hint: str = "") -> list[str]: ...
 
     @abstractmethod
     def analyze_delivery(self, audio_path: str | None, text: str, translation: str, context: list[str],
@@ -207,7 +224,7 @@ class LLMConnector(Connector):
     def back_translate(self, source: str, translation: str, src: str, dst: str) -> BackTranslation: ...
 
     @abstractmethod
-    def speaker_profile(self, audio_path: str | None, sample_text: str) -> SpeakerProfile: ...
+    def speaker_profile(self, audio_path: str | None, sample_text: str, context: str = "", clips: list[str] | None = None) -> SpeakerProfile: ...
 
     def transcribe_overlap(self, audio_path: str, speakers: list[str]) -> dict[str, str]:  # assisted split
         return {}

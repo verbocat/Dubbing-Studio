@@ -39,6 +39,7 @@ from app.connectors.base import (
 )
 from app.core.text import strip_tags
 from app.core.timebase import SR
+from app.services import tone
 
 _tok: dict = {}
 
@@ -171,32 +172,48 @@ class Gemini(LLMConnector):
             r = _check(c.post(url, json=body, headers=headers))
         return r.json()["candidates"][0]["content"]["parts"][0]["text"]
 
-    def _json(self, prompt: str, audio_path: str | None = None):
+    def _json(self, prompt: str, audio_path: str | None = None, clips: list[str] | None = None):
         parts: list[dict] = [{"text": prompt}]
         if audio_path and Path(audio_path).exists():
             parts.append({"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(Path(audio_path).read_bytes()).decode()}})
+        for clip in clips or []:  # short video clips (picture and sound together)
+            if Path(clip).exists():
+                parts.append({"inlineData": {"mimeType": "video/mp4", "data": base64.b64encode(Path(clip).read_bytes()).decode()}})
         txt = self._gen(parts)
         m = re.search(r"[\[{].*[\]}]", txt, re.S)
         return json.loads(m.group(0) if m else txt)
 
-    def _obj(self, prompt: str, audio_path: str | None = None) -> dict:
+    def _obj(self, prompt: str, audio_path: str | None = None, clips: list[str] | None = None) -> dict:
         """Like _json but always a dict: models sometimes wrap the answer in a list or add nothing usable."""
-        d = self._json(prompt, audio_path)
+        d = self._json(prompt, audio_path, clips)
         if isinstance(d, list):
             d = next((x for x in d if isinstance(x, dict)), {})
         return d if isinstance(d, dict) else {}
 
-    def shorten(self, text, target_chars, language, mode="shorten", tone="", context=None, glossary=None, n=1):
-        p = (f"{mode} this {language} dubbing line to about {target_chars} characters keeping meaning, tone ({tone}) and any "
-             f"names/numbers. Neighbouring lines: {context}. Glossary: {glossary}. Line: {text!r}. "
-             f'Return JSON {{"options": [{n} strings]}}.')
-        return [strip_tags(str(o)) for o in self._obj(p).get("options", [])][:n] or [text]
+    def shorten(self, text, target_chars, language, mode="shorten", tone="", context=None, glossary=None, n=1, hint=""):
+        cur = len(strip_tags(text))
+        what = {
+            "shorten": f"Make it SHORTER: at most {target_chars} characters (it is {cur} now). Drop filler and repetition; keep every fact, name, number and the feeling.",
+            "lengthen": f"Make it a little LONGER so the voice fills its time slot: aim for about {target_chars} characters (it is {cur} now). Add natural "
+                        "spoken emphasis, a short address or a filler word a real person would say. Never add new facts.",
+            "rephrase": f"Say the SAME thing in clearly DIFFERENT words, about as long as now ({cur} characters, never more than {max(target_chars, cur)}).",
+        }[mode if mode in ("shorten", "lengthen", "rephrase") else "shorten"]
+        p = (f"You are a senior {language} dubbing script writer. {what} Write it the way a real native {language} speaker would say it ALOUD "
+             "in everyday life: spoken and natural, not bookish, never word for word from English. Keep the speaker's grammatical gender and the "
+             "same feeling. Keep any audio tag in square brackets, such as [angry], exactly as it is. Use the Devanagari script for Hindi, and "
+             f"keep everyday English words people really use. Give {n} options that differ CLEARLY from each other and from the original: "
+             f"no near copies. Speaker and scene: {tone or 'unknown'}. {hint} Lines around it, in order: {context}. "
+             f"Glossary (use these terms): {glossary}. Line to change: {text!r}. "
+             f'Return JSON {{"options": [{n} strings]}} and nothing else.')
+        raw = self._obj(p).get("options", [])
+        return [strip_tags(str(o.get("text", "") if isinstance(o, dict) else o)).strip() for o in raw if o][:n] or [text]
 
     def adapt_dialogue(self, lines, src, dst, glossary=None) -> dict[str, str]:
         p = (f"You are a senior dubbing script writer for {dst}. Below is a conversation, in order. Each line has the {src} original and a "
              f"literal machine translation. Rewrite every line the way a real native {dst} speaker of that person's age and gender would say "
              "it in everyday life: natural, idiomatic, warm, never word for word. Children speak simply and playfully. Use the right "
-             "grammatical gender for the speaker. Everyday English words people really use (toy, teddy, cool, best friend, sorry) may stay "
+             "grammatical gender for the speaker; when a speaker's gender is empty it is unknown, so avoid wording that reveals it where the "
+             "language allows. Everyday English words people really use (toy, teddy, cool, best friend, sorry) may stay "
              f"as they are, written in the {dst} script. Keep the meaning, names, numbers and the feeling. Answers must fit the question "
              "before them, and the same thing gets the same name through the whole conversation. Each line must stay within its max_chars "
              "(a hard limit, the voice has to say it in the same time as the original). Add no explanations. "
@@ -210,8 +227,10 @@ class Gemini(LLMConnector):
 
     def analyze_delivery(self, audio_path, text, translation, context, profile) -> Delivery:
         p = (f"Analyse the delivery of this line from the audio. Source: {text!r}. Translation: {translation!r}. Context: {context}. "
-             f"Speaker: {profile}. Return JSON with emotion, intensity(0-3), pace(slow|normal|fast), volume(whisper|normal|shout), "
-             "notes, tags(list of short lowercase provider tags such as laughs, sighs), confidence(0-1).")
+             f"Speaker: {profile}. Listen to HOW it is said, not just the words, and to what the scene is (an argument, a joke, a scolding). "
+             f"Return JSON with emotion (choose exactly one of: {', '.join(tone.EMOTIONS)}), intensity (0 none, 1 mild, 2 strong, 3 very strong), "
+             "pace(slow|normal|fast), volume(whisper|normal|shout; shout when the voice is raised), "
+             "notes (one short sentence), tags (only real sounds heard, such as laughs, sighs, gasps; usually empty), confidence(0-1).")
         d = self._obj(p, audio_path)
         d["source"] = "ai"
         try:
@@ -224,12 +243,20 @@ class Gemini(LLMConnector):
              '{"back_text": str, "fidelity": 0-1, "issues": [str]}.')
         return BackTranslation(**self._obj(p))
 
-    def speaker_profile(self, audio_path, sample_text) -> SpeakerProfile:
-        how = "Listen to the audio and judge the VOICE (pitch, age, energy), not just the words. " if audio_path else ""
-        d = self._obj(f"{how}Describe this one speaker so a matching voice actor can be cast. Return JSON "
-                      '{"gender": "male|female", "age": "child|young|adult|senior", '
-                      '"tone": "3 to 5 plain words about the sound, e.g. warm, energetic, childlike, deep, calm"}. '
-                      f"What they say: {sample_text!r}", audio_path)
+    def speaker_profile(self, audio_path, sample_text, context="", clips=None) -> SpeakerProfile:
+        look = ("The attached video clips show this speaker talking, with sound. Several characters may be on screen: the speaker is the one "
+                "whose mouth moves with this voice. For a cartoon, judge the character that is drawn. " if clips else "")
+        how = "Listen to the audio and judge the VOICE (pitch, age, energy), not just the words. " if audio_path or clips else ""
+        d = self._obj(f"{look}{how}Describe this one speaker so a matching voice actor can be cast and the translation uses the right "
+                      "grammatical gender. Use EVERY clue: the picture, the voice, what they say, and how the others in the conversation "
+                      "address or talk about them (names, he/she, sir/madam, 'my son', 'teacher'). Return JSON "
+                      '{"gender": "male|female|unknown", "age": "child|young|adult|senior", '
+                      '"tone": "3 to 5 plain words about the sound, e.g. warm, energetic, childlike, deep, calm", '
+                      '"confidence": a number from 0 to 1, "evidence": "one short sentence: what told you"}. '
+                      "If the clues truly do not settle the gender, answer gender \"unknown\" with a low confidence: a wrong guess is "
+                      f"far worse than an honest unknown. What this speaker says: {sample_text!r}. "
+                      f"The whole conversation, for context: {context!r}", audio_path, clips)
+        d["source"] = "ai"
         try:
             return SpeakerProfile(**{k: v for k, v in d.items() if k in SpeakerProfile.model_fields})
         except ValueError:

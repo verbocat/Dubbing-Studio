@@ -29,6 +29,7 @@ from app.connectors.base import (
 )
 from app.core.text import strip_tags
 from app.core.timebase import SR
+from app.services import tone
 
 BASE = "https://api.elevenlabs.io"
 TAG_MODELS = ("eleven_v3", "eleven_v4")
@@ -120,18 +121,20 @@ class ElevenLabsTTS(TTSConnector):
                 text = text.replace(p["word"], p["say"])
         if self.voice_caps(req.voice_id, req.model).supports_tags and req.delivery:
             d = req.delivery
-            tags = list(d.tags)
-            if d.emotion and d.emotion != "neutral" and d.emotion not in tags:
-                tags.insert(0, d.emotion)
-            if d.volume == "whisper":
-                tags.append("whispers")
-            text = "".join(f"[{t}] " for t in tags[:3]) + text
+            text = "".join(f"[{t}] " for t in tone.tags_for(d)) + tone.punctuate(text, d)
         return text
 
     def synthesize(self, req: TTSRequest, out_path: str) -> TTSResult:
         sent = self.adapt_text(req)
         body = {"text": sent, "model_id": self._model(req.model),
                 "voice_settings": {"speed": max(0.7, min(1.2, req.rate))}}
+        if req.delivery:  # angry and shouted lines must not come out casual: let the voice act (see services/tone.py)
+            tagged = self._model(req.model) in TAG_MODELS
+            stab = tone.stability(req.delivery, tagged)
+            if stab is not None:
+                body["voice_settings"]["stability"] = stab
+            if not tagged and (sty := tone.style(req.delivery)):
+                body["voice_settings"]["style"] = sty
         if req.language and self._model(req.model) not in TAG_MODELS:
             body["language_code"] = req.language
         with _client(self.timeout_s) as c:
@@ -167,8 +170,9 @@ class ElevenLabsVoices(VoiceProvider):
             r = _check(c.get("/v2/voices", params={"search": f.get("q", ""), "page_size": 100}))
             out += [self._info(v) for v in r.json().get("voices", [])]
             if f.get("library"):
-                params = {"page_size": 50, "language": language or None, "gender": f.get("gender"), "age": f.get("age"),
-                          "accent": f.get("accent"), "use_cases": f.get("use_case"), "search": f.get("q")}
+                # most used in the past year first: a proven voice beats the newest upload. Age is scored here, not asked of the service.
+                params = {"page_size": 100, "sort": "usage_character_count_1y", "language": language or None, "gender": f.get("gender"),
+                          "age": f.get("age"), "accent": f.get("accent"), "use_cases": f.get("use_case"), "search": f.get("q")}
                 r = _check(c.get("/v1/shared-voices", params={k: v for k, v in params.items() if v}))
                 for v in r.json().get("voices", []):
                     vi = self._info(v, shared=True)

@@ -63,7 +63,7 @@ def synth(project: Project, text: str, voice: Voice, delivery: Delivery | None, 
                      model=(project.settings or {}).get("tts_model", ""), delivery=delivery, rate=rate,
                      pronunciations=project.pronunciations or [])
     key = content_hash(tts.name, req.model, req.voice_id, req.language, req.text, req.rate,
-                       delivery.model_dump() if delivery else None, req.pronunciations)
+                       delivery.model_dump() if delivery else None, req.pronunciations, "tone2")
     tmp = str(get_settings().tmp_dir / f"{uuid.uuid4().hex}.wav")
     return run_connector(tts, "synthesize", lambda: tts.synthesize(req, tmp), cache_key=key, units=len(strip_tags(text)) or len(text),
                          project_id=project.id, job_id=job_id, encode=_enc, decode=_dec)
