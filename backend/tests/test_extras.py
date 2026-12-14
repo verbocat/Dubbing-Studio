@@ -311,8 +311,9 @@ def test_two_children_do_not_get_a_grown_up_voice_or_the_same_voice():
         return Voice(id=i, provider="fake", name=name, gender="female", age=age, accent="", languages=list(langs), caps={"style": style},
                      source="library", in_account=True, tags=[])
 
-    cat = [voice("a", "Jessica - Playful, Bright, Warm", "young", "cute conversational youthful"),
-           voice("b", "Sarah - Mature, Reassuring, Confident", "young", "professional entertainment"),
+    # multilingual voices (like the real account voices), so none of them counts as a native Hindi voice here
+    cat = [voice("a", "Jessica - Playful, Bright, Warm", "young", "cute conversational youthful", langs=("hi", "en")),
+           voice("b", "Sarah - Mature, Reassuring, Confident", "young", "professional entertainment", langs=("hi", "en")),
            voice("c", "Laura - Enthusiast, Quirky Attitude", "young", "sassy social_media", langs=("en",))]
     taken: set[str] = set()
     got = []
