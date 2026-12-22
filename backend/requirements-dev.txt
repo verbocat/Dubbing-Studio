@@ -1,0 +1,7 @@
+# Test and lint tools (not needed to run the app).
+-r requirements.txt
+pytest==9.2.0
+pytest-asyncio==1.5.0
+ruff==0.17.6
+pip-tools==7.7.0
+pip-audit==2.10.1
