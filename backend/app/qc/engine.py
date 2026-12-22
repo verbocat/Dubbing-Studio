@@ -5,23 +5,24 @@ from __future__ import annotations
 import difflib
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 from sqlalchemy.orm import Session
 
-from app.audio import ff, loudness
+from app.audio import ff, loudness, repair
 from app.connectors import registry
 from app.connectors.base import PermanentError, TransientError, run_connector
-from app.core.text import numbers, strip_tags
+from app.core.text import glossary_pairs, numbers, strip_tags
 from app.core.timebase import SR
 from app.models import QcIssue, QcRun, Segment
-from app.services.languages import get_language
+from app.qc import mixcheck
+from app.services.languages import get_language, normalize, script_ranges
 from app.storage.local import get_storage
 
 SEV_ORDER = {"blocker": 0, "major": 1, "minor": 2, "info": 3}
 PROFANITY = {"en": {"damn", "shit", "fuck", "bastard"}, "hi": set()}
-SCRIPT_RANGES = {"hi": (0x0900, 0x097F)}
 
 
 @dataclass
@@ -51,17 +52,20 @@ def clip_stats(path: str) -> dict:
         dropout = bool(len(inner) > 6 and (~inner).mean() > 0.5)
     else:
         dropout = rms < 1e-4
-    d = np.abs(np.diff(x))
-    clicks = int((d > max(0.3, 6 * float(d.mean() + 1e-9) + 0.25)).sum()) if len(d) else 0
-    return {"peak": peak, "rms_db": 20 * np.log10(rms + 1e-9), "clicks": clicks, "dropout": dropout}
+    # impulsive clicks only: the old rule (any big sample-to-sample jump) also counted loud "s" sounds and shouts
+    clicks = len(mixcheck.find_clicks(x))
+    # flattened peaks: short runs are redrawn automatically in the mix (audio/repair.py), only longer ones need a new take
+    unfixable = repair.declip(x)[2] if peak >= repair.CLIP_LEVEL else 0
+    return {"peak": peak, "rms_db": 20 * np.log10(rms + 1e-9), "clicks": clicks, "dropout": dropout, "clipped": unfixable}
 
 
 def _script_ratio(text: str, lang: str) -> float | None:
-    r = SCRIPT_RANGES.get(lang)
-    letters = [c for c in text if c.isalpha()]
-    if not r or not letters:
+    """Share of the letters that are in the dub language's own script (None when the script is unknown or mixed)."""
+    rr = script_ranges(lang)
+    letters = [c for c in strip_tags(text) if c.isalpha()]
+    if not rr or not letters:
         return None
-    return sum(1 for c in letters if r[0] <= ord(c) <= r[1]) / len(letters)
+    return sum(1 for c in letters if any(a <= ord(c) <= b for a, b in rr)) / len(letters)
 
 
 def check_segments(db: Session, project, segs: list[Segment], stage: str, opts: dict) -> list[Issue]:
@@ -95,15 +99,15 @@ def check_segments(db: Session, project, segs: list[Segment], stage: str, opts: 
             continue
         if project.source_lang != dub and tr.strip().lower() == s.text.strip().lower():
             out.append(Issue("coverage", "untranslated", "major", "The line is identical to the source.", "Translate it.", s.id, s.start_ms))
-        for g in gloss:
-            if g.get("src") and g.get("dst") and g["src"].lower() in s.text.lower() and g["dst"].lower() not in tr.lower():
-                out.append(Issue("coverage", "glossary", "minor", f"Glossary term '{g['src']}' should read '{g['dst']}'.",
+        for g_src, g_dst in glossary_pairs(gloss):
+            if g_src.lower() in s.text.lower() and g_dst.lower() not in tr.lower():
+                out.append(Issue("coverage", "glossary", "minor", f"Glossary term '{g_src}' should read '{g_dst}'.",
                                  "Use the glossary term.", s.id, s.start_ms))
         if set(numbers(s.text)) - set(numbers(tr)) and project.source_lang != dub:
             out.append(Issue("coverage", "numbers", "major", "A number from the source is missing in the translation.",
                              "Keep all numbers.", s.id, s.start_ms))
         words = set(re.findall(r"\w+", tr.lower()))
-        if words & PROFANITY.get(dub, set()):
+        if words & PROFANITY.get(normalize(dub), set()):
             out.append(Issue("coverage", "profanity", "info", "Possible profanity or offensive wording.", "Review wording.", s.id, s.start_ms))
         if s.active_audio_id is None and s.status in ("approved", "audio_rendered", "needs_review"):
             out.append(Issue("speech", "no_audio", "blocker", "This line has no generated audio.", s.status_reason or "Regenerate the voice.", s.id, s.start_ms))
@@ -120,6 +124,17 @@ def check_segments(db: Session, project, segs: list[Segment], stage: str, opts: 
                 out.append(Issue("timing", "overrun", "major", f"The voice runs {over} ms past its slot.", "Shorten the text or extend the slot.", s.id, s.start_ms + slot))
             elif over > 40:
                 out.append(Issue("timing", "overrun", "minor", f"The voice runs {over} ms past its slot.", "Shorten slightly.", s.id, s.start_ms + slot))
+            ls = fit.get("lip_sync") if isinstance(fit.get("lip_sync"), dict) else {}
+            if ls.get("in_sync") is False:  # the 0.5 s goal: dub and original start and end together
+                g0, g1 = int(ls.get("start_gap_ms") or 0), int(ls.get("end_gap_ms") or 0)
+                where = []
+                if abs(g0) > 500:
+                    where.append(f"starts {abs(g0) / 1000:.1f} s {'after' if g0 > 0 else 'before'}")
+                if abs(g1) > 500:
+                    where.append(f"ends {abs(g1) / 1000:.1f} s {'after' if g1 > 0 else 'before'}")
+                out.append(Issue("timing", "lip_sync", "major", f"Out of lip sync: the voice {' and '.join(where) or 'is off'} the original "
+                                 "(goal: within 0.5 s).", "Regenerate (a new pace is picked), or adjust the text or Speed.",
+                                 s.id, s.start_ms))
             if (fit.get("rate", 1) * fit.get("tempo", 1)) > 1.3:
                 out.append(Issue("timing", "excessive_speedup", "major", "The line was sped up a lot.", "Shorten the text instead.", s.id, s.start_ms))
         # speech: local audio checks
@@ -132,8 +147,8 @@ def check_segments(db: Session, project, segs: list[Segment], stage: str, opts: 
                 cs = clip_stats(path)
                 if cs["dropout"] or cs["rms_db"] < -60:
                     out.append(Issue("speech", "silence_dropout", "blocker", "The generated clip is silent or has dropouts.", "Regenerate.", s.id, s.start_ms))
-                if cs["peak"] >= 0.999:
-                    out.append(Issue("speech", "clipping", "major", "The clip is clipping.", "Lower the line gain and regenerate.", s.id, s.start_ms))
+                if cs["clipped"]:
+                    out.append(Issue("speech", "clipping", "major", "The take is distorted (flattened at full volume).", "Regenerate the line.", s.id, s.start_ms))
                 if cs["clicks"] > 3:
                     out.append(Issue("speech", "clicks", "minor", "Clicks or pops detected.", "Regenerate.", s.id, s.start_ms))
                 loud.setdefault(s.speaker_id or "-", []).append(cs["rms_db"])
@@ -142,7 +157,7 @@ def check_segments(db: Session, project, segs: list[Segment], stage: str, opts: 
                     out += _roundtrip(db, project, s, path, tr, dub)
         if opts.get("backtranslate") and tr:
             out += _backtranslate(project, s, tr)
-        if tr and L.script == "Devanagari":
+        if tr and L.script != "Latin":  # Latin-script languages share letters with names and loanwords: no reliable check
             r = _script_ratio(tr, dub)
             if r is not None and r < 0.3 and len(tr) > 6:
                 out.append(Issue("speech", "wrong_script", "major", "The text is not in the dub language script.", "Check the translation.", s.id, s.start_ms))
@@ -278,6 +293,64 @@ def _bed_lag_ms(a: str, b: str, max_s: int = 120) -> float | None:
     maxlag = 100  # +-500 ms
     best = max(range(-maxlag, maxlag + 1, 1), key=lambda k: float(np.dot(ea[max(0, k): n + min(0, k)], eb[max(0, -k): n - max(0, k)]) if True else 0))
     return best * 5.0
+
+
+def check_final_mix(db: Session, project, mix_info: dict) -> list[Issue]:
+    """Listening checks on the finished mix against the original (qc/mixcheck.py): measured sync, level against the
+    scene, level jumps, voice bleed, take glitches, speech holes, dead air. Free and local."""
+    from app.models import SegmentAudio, Track
+
+    st = get_storage()
+    pid = project.id
+    w = lambda rel: str(st.path(f"p/{pid}/work/{rel}"))  # noqa: E731
+    need = {"original": w("audio48.wav"), "vocals": w("sep/vocals.wav"), "background": w("sep/background.wav")}
+    if not all(Path(v).exists() for v in need.values()) or not mix_info.get("dialogue"):
+        return []
+    tracks = db.query(Track).filter_by(project_id=pid).all()
+    any_solo = any(t.solo for t in tracks)
+    silent = {t.id for t in tracks if t.mute or (any_solo and not t.solo)}
+    default_track = next((t.id for t in tracks if t.type == "main_character"), tracks[0].id if tracks else "")
+    segs = db.query(Segment).filter_by(project_id=pid).order_by(Segment.start_ms).all()
+    lines = []
+    for s in segs:
+        clip = None
+        if s.active_audio_id and s.status != "rejected":
+            a = db.get(SegmentAudio, s.active_audio_id)
+            if a and a.source != "original" and st.exists(a.storage_key):
+                clip = str(st.path(a.storage_key))
+        lines.append(mixcheck.MLine(s.id, s.speaker_id or "", s.kind, s.start_ms, s.end_ms, clip, (s.track_id or default_track) in silent))
+    mo = (project.settings or {}).get("mix") or {}
+    from app.pipeline.steps_audio import default_duck_db
+
+    mm = mixcheck.measure(lines, dialogue=mix_info["dialogue"], bed=mix_info["bed"], mix=mix_info["mix"],
+                          duck_db=float(mo.get("duck_db", default_duck_db(project))), duration_ms=project.duration_ms, **need)
+    planned_off = {s.id for s in segs if isinstance((s.fit or {}).get("lip_sync"), dict) and s.fit["lip_sync"].get("in_sync") is False}
+    out = []
+    for d in mixcheck.issues(mm):
+        if d["check"] == "sync_measured" and d["segment_id"] in planned_off:
+            continue  # already reported as "Out of lip sync" from the line's own timing
+        out.append(Issue(d["area"], d["check"], d["severity"], d["message"], d["fix"], d["segment_id"], d["at_ms"]))
+    return out
+
+
+MIX_CHECKS = ("sync_measured", "scene_level", "level_jump", "voice_bleed", "line_missing", "speech_hole", "dead_air",
+              "glitch_clicks", "glitch_clipping", "glitch_gap", "glitch_noise", "glitch_silent")
+
+
+def persist_mix_checks(db: Session, project_id: str, issues: list[Issue]) -> QcRun:
+    """Store the final-mix listening checks after a mix: replaces only the previous listening-check findings, so the
+    line checks and any waivers stay as they are."""
+    for old in db.query(QcIssue).filter(QcIssue.project_id == project_id, QcIssue.status == "open", QcIssue.check.in_(MIX_CHECKS)):
+        old.status = "fixed"
+    run = QcRun(project_id=project_id, stage="mixcheck")
+    db.add(run)
+    db.flush()
+    for i in issues:
+        db.add(QcIssue(run_id=run.id, project_id=project_id, segment_id=i.segment_id, area=i.area, check=i.check,
+                       severity=i.severity, at_ms=i.at_ms, message=i.message, fix=i.fix))
+    run.summary = {k: sum(1 for i in issues if i.severity == k) for k in SEV_ORDER}
+    db.flush()
+    return run
 
 
 def persist(db: Session, project_id: str, stage: str, issues: list[Issue], seg_scope: list[str] | None) -> QcRun:

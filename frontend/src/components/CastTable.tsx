@@ -1,12 +1,14 @@
 import { useState } from 'react'
 import { Download } from 'lucide-react'
 import { api } from '../lib/api'
+import { serviceLabel } from '../lib/brand'
 import { useFetch } from '../lib/hooks'
 import type { Page, Project, Segment, Speaker } from '../lib/types'
 import { Button, Empty, Skeleton } from './ui'
 import VoicePicker, { usePreviewPlayer } from './VoicePicker'
 import { toast } from '../state/ui'
 import { useAuth } from '../state/auth'
+import { tone } from '../lib/tone'
 import { Play, Square } from 'lucide-react'
 
 /** Who speaks with which voice, per project and language: swap and preview on the speaker's own line. */
@@ -22,7 +24,7 @@ export default function CastTable({ projectId }: { projectId: string }) {
   const lineOf = (s: Speaker) => segs?.items.find((x) => x.speaker_id === s.id && x.translation)
   const count = (s: Speaker) => segs?.items.filter((x) => x.speaker_id === s.id).length ?? 0
   const csv = () => {
-    const rows = [['Speaker', 'Gender', 'Age', 'Voice', 'Provider', 'Source', 'Consent', 'Lines'], ...sp.items.map((s) => [s.name, s.gender, s.age, s.voice?.name ?? '', s.voice?.provider ?? '', s.voice?.source ?? '', s.consent ? 'yes' : '', String(count(s))])]
+    const rows = [['Speaker', 'Gender', 'Age', 'Voice', 'Voice engine', 'Source', 'Consent', 'Lines'], ...sp.items.map((s) => [s.name, s.gender, s.age, s.voice?.name ?? '', serviceLabel(s.voice?.provider), s.voice?.source ?? '', s.consent ? 'yes' : '', String(count(s))])]
     const url = URL.createObjectURL(new Blob([rows.map((r) => r.map((c) => `"${c.replace(/"/g, '""')}"`).join(',')).join('\n')], { type: 'text/csv' }))
     const a = document.createElement('a')
     a.href = url
@@ -58,7 +60,7 @@ export default function CastTable({ projectId }: { projectId: string }) {
               return (
                 <tr key={s.id} className="border-b border-s3">
                   <td className="p-3">
-                    <span className="mr-2 inline-block size-2.5 rounded-full" style={{ background: s.color }} aria-hidden />
+                    <span className="mr-2 inline-block size-2.5 rounded-full" style={{ background: tone(s.color) }} aria-hidden />
                     {s.name}
                   </td>
                   <td className="p-3 text-muted">{[s.gender, s.age].filter(Boolean).join(', ') || 'not set'}</td>

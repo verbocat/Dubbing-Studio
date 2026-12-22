@@ -13,7 +13,7 @@ from app.api.segments import apply_edit, ctx, load_seg, seg_out
 from app.audio import ff
 from app.auth.provider import Access, CurrentUser, current_user, get_access
 from app.connectors import registry
-from app.connectors.base import run_connector
+from app.connectors.base import PermanentError, TransientError, run_connector
 from app.core.errors import ApiError, not_found
 from app.core.timebase import ms_to_s, s_to_ms
 from app.db.base import SessionLocal, get_db
@@ -25,6 +25,7 @@ from app.pipeline.steps_export import _cues, export_files
 from app.qc import engine
 from app.services import qc_bridge
 from app.services.common import audit, pkey
+from app.services.languages import AUTO, name_of, normalize
 from app.storage.local import get_storage, sign_url, verify_signed
 
 router = APIRouter(tags=["studio"])
@@ -287,6 +288,64 @@ def peaks(name: str, buckets: int = 2000, a: Access = Depends(get_access)):
     data = {"peaks": ff.peaks(src, buckets), "duration": ms_to_s(a.project.duration_ms)}
     cache.write_text(json.dumps(data))
     return data
+
+
+def _subtitle_tracks(p: Project, db: Session) -> list[dict]:
+    """Every subtitle language this project can show: the dub, the original speech, and each extra language."""
+    segs = db.query(Segment).filter_by(project_id=p.id).all()
+    out = [{"code": p.dub_lang, "name": name_of(p.dub_lang), "kind": "dub", "ready": any((s.translation or "").strip() for s in segs)},
+           {"code": p.source_lang, "name": name_of(p.source_lang) if p.source_lang != AUTO else "Original speech", "kind": "source",
+            "ready": any((s.text or "").strip() for s in segs)}]
+    for lang in p.subtitle_langs or []:
+        if lang in (p.source_lang, p.dub_lang):
+            continue
+        out.append({"code": lang, "name": name_of(lang), "kind": "extra",
+                    "ready": any(((s.extra_translations or {}).get(lang) or "").strip() for s in segs)})
+    return out
+
+
+@router.get("/projects/{project_id}/subtitles")
+def subtitle_tracks(a: Access = Depends(get_access), db: Session = Depends(get_db)):
+    p = a.project
+    return {"items": _subtitle_tracks(p, db), "default": (p.settings or {}).get("subtitle_default", "")}
+
+
+@router.post("/projects/{project_id}/subtitles/{lang}/generate", dependencies=[Depends(rate_limit("subtitles", 10))])
+def subtitle_generate(lang: str, a: Access = Depends(get_access), db: Session = Depends(get_db)):
+    """Add a subtitle language after the project was made (or make it again): translates the original lines.
+    Uses the translation service, so it may cost money on a paid one."""
+    a.require_manage()
+    p = a.project
+    code = normalize(lang)
+    if not code or code == AUTO:
+        raise ApiError(400, "Choose a language.", "bad_language")
+    if code in (p.source_lang, p.dub_lang):
+        return {"items": _subtitle_tracks(p, db), "translated": 0}
+    segs = db.query(Segment).filter_by(project_id=p.id).order_by(Segment.start_ms, Segment.end_ms).all()
+    if not any((s.text or "").strip() for s in segs):
+        raise ApiError(409, "There are no transcribed lines yet. Wait for the transcription to finish.", "not_ready")
+    from app.pipeline.steps_text import translate_subtitles
+
+    try:
+        n = translate_subtitles(p, segs, code, f"subs:{p.id}", None)
+    except (TransientError, PermanentError) as exc:
+        raise ApiError(502, f"The translation service could not make {name_of(code)} subtitles: {str(exc)[:160]}", "translate_failed") from exc
+    if code not in (p.subtitle_langs or []):
+        p.subtitle_langs = [*(p.subtitle_langs or []), code]
+    audit(db, a.user.id, "subtitles.generate", p.id, lang=code, lines=n)
+    return {"items": _subtitle_tracks(p, db), "translated": n}
+
+
+@router.put("/projects/{project_id}/subtitles/default")
+def subtitle_default(body: dict, a: Access = Depends(get_access), db: Session = Depends(get_db)):
+    """Which subtitle the exported video shows at start ("" = none; every language is still inside as a track)."""
+    a.require_manage()
+    p = a.project
+    code = normalize(str(body.get("lang") or ""))
+    if code and code not in {t["code"] for t in _subtitle_tracks(p, db)}:
+        raise ApiError(400, "That subtitle language is not in this project.", "bad_language")
+    p.settings = {**(p.settings or {}), "subtitle_default": code}
+    return {"default": code}
 
 
 @router.get("/projects/{project_id}/subtitles/{lang}")

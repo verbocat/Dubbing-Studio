@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from app.audio.ff import FFError
 from app.connectors.base import BudgetExceeded, PermanentError, content_hash
+from app.core.brand import scrub
 from app.core.errors import ApiError
 from app.db.base import bound_session, session_scope
 from app.models import Artifact, Job, JobStep, MediaAsset, Project
@@ -72,7 +73,7 @@ def _set_step(job_id: str, project_id: str, step: str, status: str, msg: str = "
         j = s.get(Job, job_id)
         if j:
             j.current_step = step
-        emit(s, project_id, job_id, "step", step=step, status=status, message=msg)
+        emit(s, project_id, job_id, "step", step=step, status=status, message=scrub(msg) if msg else msg)
 
 
 def friendly(e: Exception) -> str:
@@ -170,6 +171,7 @@ def run_job(job_id: str) -> str:
 
 
 def _fail(job_id: str, pid: str, step: str, msg: str) -> None:
+    msg = scrub(msg)  # users see this; the full error with service names is in the log above
     _set_step(job_id, pid, step or "upload", "failed", msg)
     with session_scope() as s:
         p = s.get(Project, pid)

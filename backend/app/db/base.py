@@ -75,6 +75,21 @@ def bound_session() -> Iterator[Session]:
 
 
 @contextmanager
+def share_session(db: Session) -> Iterator[Session]:
+    """Let session_scope() calls in this thread (the connector call log, the budget check) use this open session.
+    A request that has already written something holds SQLite's write lock: a second connection would wait for it
+    (busy timeout) before it could log a call. Does nothing when a session is already shared."""
+    if getattr(_tls, "s", None) is not None:
+        yield db
+        return
+    _tls.s = db
+    try:
+        yield db
+    finally:
+        _tls.s = None
+
+
+@contextmanager
 def session_scope() -> Iterator[Session]:
     cur = getattr(_tls, "s", None)
     if cur is not None:

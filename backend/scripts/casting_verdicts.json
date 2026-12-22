@@ -1,0 +1,120 @@
+{
+  "_about": "What people said about earlier voice picks, used by casting_replay.py. good = liked or chosen by hand (want it in the top 3); bad = rejected (must not be in the top 5). Names match from the start, so 'Vedish - Expressive' matches 'Vedish - Expressive, Clear and Dramatic'.",
+  "_sources": {
+    "Subandi": "user liked Vedish (teacher) and Amit (boy) in Subandi 3/4/5; rejected deep narrator Rudra (Subandi 3), Adik M (Subandi 5, sounds like a woman), Chintu (too young) and squeaky Pintu (Subandi 6); picked Raghav by hand for the Subandi 6 teacher. Subandi Video 3 is left out: it was made before the content profile existed, so a replay of it does not show how a new dub is cast.",
+    "breaking bad": "CEO review Dec 17 rejected the narrator voices (Bharadwaj horror narrator, Rishab suspense narrator, Saurav) and a 'mature' voice (Tushaar - Mature, Deep) for the drug dealers; Dec 18 picks were called 'still not good at all'; no liked voice known yet"
+  },
+  "Subandi Video 4": {
+    "speaker_0": {
+      "good": [
+        "Vedish - Expressive"
+      ],
+      "bad": [
+        "Rudra - Warm",
+        "Adik M",
+        "Chintu"
+      ]
+    },
+    "speaker_1": {
+      "good": [
+        "Amit - Children Cartoon"
+      ],
+      "bad": [
+        "Pintu"
+      ]
+    }
+  },
+  "Subandi Video 5(engine)": {
+    "speaker_0": {
+      "good": [
+        "Vedish - Expressive"
+      ],
+      "bad": [
+        "Rudra - Warm",
+        "Adik M",
+        "Chintu"
+      ]
+    },
+    "speaker_1": {
+      "good": [
+        "Amit - Children Cartoon"
+      ],
+      "bad": [
+        "Pintu"
+      ]
+    }
+  },
+  "Subandi Video 6(engine)": {
+    "speaker_0": {
+      "good": [
+        "Vedish - Expressive",
+        "Raghav - Calm, Confident"
+      ],
+      "bad": [
+        "Rudra - Warm",
+        "Adik M",
+        "Chintu"
+      ]
+    },
+    "speaker_1": {
+      "good": [
+        "Amit - Children Cartoon"
+      ],
+      "bad": [
+        "Pintu"
+      ]
+    }
+  },
+  "breaking bad": {
+    "speaker_0": {
+      "bad": [
+        "Bharadwaj",
+        "Rishab M",
+        "Saurav",
+        "Tushaar Shetty - Mature"
+      ]
+    },
+    "speaker_1": {
+      "bad": [
+        "Bharadwaj",
+        "Rishab M",
+        "Saurav",
+        "Tushaar Shetty - Mature"
+      ]
+    },
+    "speaker_2": {
+      "bad": [
+        "Bharadwaj",
+        "Rishab M",
+        "Saurav",
+        "Tushaar Shetty - Mature"
+      ]
+    }
+  },
+  "breaking bad 2": {
+    "speaker_0": {
+      "bad": [
+        "Bharadwaj",
+        "Rishab M",
+        "Saurav",
+        "Tushaar Shetty - Mature"
+      ]
+    },
+    "speaker_1": {
+      "bad": [
+        "Bharadwaj",
+        "Rishab M",
+        "Saurav",
+        "Tushaar Shetty - Mature"
+      ]
+    },
+    "speaker_2": {
+      "bad": [
+        "Bharadwaj",
+        "Rishab M",
+        "Saurav",
+        "Tushaar Shetty - Mature"
+      ]
+    }
+  }
+}

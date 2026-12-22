@@ -17,6 +17,12 @@ function SaveStatus() {
   const ctl = useStudio()
   const { status, pending } = useSel(ctl.store, (s) => s.save)
   const jobs = useSel(ctl.store, (s) => s.jobsRunning)
+  // name the work that is really running: a tweak only rebuilds the mix, it does not make new voice
+  const work = useSel(ctl.store, (s) =>
+    s.segments.some((x) => x.activity === 'translating') ? 'Translating'
+      : s.segments.some((x) => x.activity === 'voicing') ? 'Generating voice'
+        : s.jobStep === 'qc_export' || s.jobStep === 'download' ? 'Updating export files'
+          : 'Updating mix')
   const map = {
     idle: { icon: <Cloud size={14} />, text: 'Autosave on', tone: 'text-muted' },
     saving: { icon: <Loader2 size={14} className="animate-spin" />, text: `Saving${pending > 1 ? ` ${pending} edits` : ''}`, tone: 'text-muted' },
@@ -31,7 +37,7 @@ function SaveStatus() {
       </span>
       {jobs > 0 && (
         <span className="flex items-center gap-1 text-accent-soft">
-          <Loader2 size={12} className="animate-spin" /> Generating voice
+          <Loader2 size={12} className="animate-spin" /> {work}
         </span>
       )}
     </span>
@@ -58,10 +64,9 @@ function BatchDialog({ onClose }: { onClose: () => void }) {
           disabled={!stale}
           onClick={async () => {
             if (!(await confirm({ title: `Regenerate ${stale} lines?`, confirmLabel: 'Regenerate' }))) return
-            const r = await ctl.post<{ count: number }>('/regenerate-stale')
-            if (r) {
-              ctl.set((s) => ({ jobsRunning: s.jobsRunning + 1 }))
-              done(`Generating ${r.count} lines.`)
+            const n = await ctl.regenerateStale()
+            if (n !== null) {
+              done(`Generating ${n} lines.`)
               onClose()
             }
           }}
@@ -114,7 +119,7 @@ function BatchDialog({ onClose }: { onClose: () => void }) {
       <Button
         disabled={!voice}
         onClick={async () => {
-          const r = await ctl.post<{ count: number }>('/segments/bulk', { speaker_id: sp, action: 'voice', value: { value: voice === '__own__' ? null : voice } })
+          const r = await ctl.bulk({ speaker_id: sp }, 'voice', { value: voice === '__own__' ? null : voice })
           if (r) done(`Voice applied to ${r.count} lines. Regenerate them to hear it.`)
         }}
       >
@@ -124,37 +129,114 @@ function BatchDialog({ onClose }: { onClose: () => void }) {
   )
 }
 
+type ExportFile = { name: string; size: number; url: string }
+/* The File System Access API (Chrome and Edge) lets the user pick a folder; other browsers download into Downloads. */
+type DirHandle = { name: string; getDirectoryHandle: (n: string, o?: { create?: boolean }) => Promise<DirHandle>; getFileHandle: (n: string, o?: { create?: boolean }) => Promise<{ createWritable: () => Promise<WritableStream> }> }
+const canPickDir = typeof window !== 'undefined' && 'showDirectoryPicker' in window
+// called on window itself: a detached reference throws "Illegal invocation" in Chrome
+const pickDir = (o: { id?: string; mode?: string }) => (window as unknown as { showDirectoryPicker: (o: { id?: string; mode?: string }) => Promise<DirHandle> }).showDirectoryPicker(o)
+const safeName = (s: string) =>
+  Array.from(s, (c) => (c.charCodeAt(0) < 32 || '<>:"/\\|?*'.includes(c) ? '_' : c))
+    .join('')
+    .replace(/[. ]+$/, '')
+    .trim()
+    .slice(0, 80) || 'export'
+
+/** Copy the exported files into a folder the user chose. Each file is streamed, so large videos are fine. */
+async function saveToFolder(dir: DirHandle, files: ExportFile[], onFile: (i: number) => void): Promise<number> {
+  let n = 0
+  for (const [i, f] of files.entries()) {
+    onFile(i)
+    const res = await fetch(f.url, { credentials: 'same-origin' })
+    if (!res.ok || !res.body) throw new Error(`Could not read ${f.name} (${res.status}).`)
+    const fh = await dir.getFileHandle(safeName(f.name.split('/').pop() || f.name), { create: true })
+    await res.body.pipeTo(await fh.createWritable())
+    n++
+  }
+  return n
+}
+
 function ExportDialog({ onClose }: { onClose: () => void }) {
   const ctl = useStudio()
-  const [files, setFiles] = useState<{ name: string; size: number; url: string }[] | null>(null)
-  const [busy, setBusy] = useState(false)
-  const run = async () => {
-    setBusy(true)
+  const project = useSel(ctl.store, (s) => s.project)
+  const [files, setFiles] = useState<ExportFile[] | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [saved, setSaved] = useState<string | null>(null)
+  const sub = `${safeName(project?.name ?? 'Project')} - dub export`
+  const exportOnServer = async (): Promise<ExportFile[] | null> => {
     await ctl.flushNow()
     try {
       await api.post(`/projects/${ctl.pid}/export`)
-      const r = await api.get<{ items: { name: string; size: number; url: string }[] }>(`/projects/${ctl.pid}/exports`)
+      const r = await api.get<{ items: ExportFile[] }>(`/projects/${ctl.pid}/exports`)
       setFiles(r.items)
       await ctl.reloadProject()
+      return r.items
     } catch {
-      /* toast shows the reason, such as open QC blockers */
+      return null /* toast shows the reason, such as open QC blockers */
+    }
+  }
+  const run = async () => {
+    setSaved(null)
+    let dir: DirHandle | null = null
+    if (canPickDir) {
+      // ask for the folder first: the browser only opens the picker straight after a click
+      try {
+        dir = await pickDir({ id: 'noun-dub-export', mode: 'readwrite' })
+      } catch {
+        return // the user closed the folder picker: nothing is exported
+      }
+    }
+    setBusy('Exporting')
+    try {
+      const out = await exportOnServer()
+      if (!out) return
+      if (!out.length) return void toast.error('The export made no files.')
+      if (dir) {
+        const target = await dir.getDirectoryHandle(sub, { create: true })
+        const n = await saveToFolder(target, out, (i) => setBusy(`Saving ${i + 1} of ${out.length}`))
+        const where = `${dir.name}\\${sub}`
+        setSaved(where)
+        toast.success(`Saved ${n} files to ${where}.`)
+      } else {
+        for (const f of out) {
+          const a = document.createElement('a')
+          a.href = f.url
+          a.download = f.name
+          a.click()
+          await new Promise((r) => setTimeout(r, 400))
+        }
+        toast.info('Your browser cannot choose a folder, so the files went to your Downloads folder.')
+      }
+    } catch (e) {
+      toast.error(`The files were exported but could not be saved to that folder: ${(e as Error).message}`)
     } finally {
-      setBusy(false)
+      setBusy(null)
     }
   }
   const list = async () => {
-    const r = await api.get<{ items: { name: string; size: number; url: string }[] }>(`/projects/${ctl.pid}/exports`).catch(() => null)
+    const r = await api.get<{ items: ExportFile[] }>(`/projects/${ctl.pid}/exports`).catch(() => null)
     if (r) setFiles(r.items)
   }
   return (
     <Modal title="Export" onClose={onClose} width={560}>
       <p className="mt-0 text-muted">Exports the dubbed audio, stems, subtitles and reports. It needs the final mix and no open QC blockers.</p>
-      <div className="mb-3 flex gap-2">
-        <Button variant="primary" busy={busy} onClick={run}>
-          Export now
+      <p className="mt-0 text-xs text-faint">
+        {canPickDir
+          ? `Export now asks where to save. The files go into a new folder named "${sub}" inside the folder you pick. The picker opens in the folder you used last time.`
+          : 'This browser cannot choose a folder (use Chrome or Edge for that). The files will go to your Downloads folder.'}
+      </p>
+      <div className="mb-3 flex items-center gap-2">
+        <Button variant="primary" busy={!!busy} onClick={run}>
+          {canPickDir ? 'Export now and choose folder' : 'Export now'}
         </Button>
         <Button onClick={list}>Show earlier exports</Button>
+        {busy && <span className="text-xs text-muted">{busy}...</span>}
       </div>
+      {saved && (
+        <p className="mt-0 text-xs text-success" role="status">
+          Saved to {saved}
+        </p>
+      )}
       {files && (
         <ul className="m-0 max-h-72 list-none overflow-auto p-0" aria-label="Exported files">
           {files.map((f) => (

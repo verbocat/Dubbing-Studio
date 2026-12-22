@@ -119,9 +119,9 @@ body {
   width: 26px;
 }
 .kt-btn[aria-pressed='true'] {
-  background: var(--kt-accent);
-  border-color: var(--kt-accent);
-  color: var(--kt-on-accent);
+  background: color-mix(in srgb, var(--kt-accent) 18%, var(--kt-s3));
+  border-color: color-mix(in srgb, var(--kt-accent) 60%, transparent);
+  color: var(--kt-text);
 }
 
 .kt-input,
@@ -187,7 +187,7 @@ body {
   color: var(--kt-text);
 }
 .kt-tab[aria-selected='true'] {
-  color: var(--kt-accent-soft);
+  color: var(--kt-text);
   border-bottom-color: var(--kt-accent);
 }
 
@@ -277,4 +277,62 @@ kbd.kt-kbd {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* Language dropdown (components/LanguagePicker.tsx): a plain select look with a small flag on the left */
+.kt-lang {
+  position: relative;
+}
+.kt-lang-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+.kt-lang-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kt-lang-list {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  z-index: 40;
+  margin: 2px 0 0;
+  padding: 4px 0;
+  list-style: none;
+  max-height: 300px;
+  overflow-y: auto;
+  background: var(--kt-s1);
+  border: 1px solid var(--kt-s5);
+  border-radius: var(--kt-r2);
+  box-shadow: var(--kt-shadow);
+}
+.kt-lang-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  cursor: pointer;
+  line-height: 20px;
+}
+.kt-lang-opt.active {
+  background: var(--kt-accent);
+  color: var(--kt-on-accent);
+}
+.kt-lang-opt[aria-selected='true'] {
+  font-weight: 600;
+}
+.kt-lang-opt[aria-disabled='true'] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.kt-lang-tag {
+  flex: none;
+  font-size: 11px;
 }

@@ -22,6 +22,23 @@ interface TrackNode {
 /** The mix file is nudged by speed up to this far apart from the video, and jumped only beyond the second limit. */
 const MIX_NUDGE_S = 0.08
 const MIX_RESYNC_S = 0.6
+/** Playback speeds offered by the player's speed button. */
+export const SPEEDS = [1, 1.25, 1.5, 2] as const
+
+/** A dub line played through an audio element (used at speeds other than 1x, where the browser keeps the voice's pitch). */
+interface ElLine {
+  el: HTMLAudioElement
+  node: MediaElementAudioSourceNode | null
+  timer: ReturnType<typeof setTimeout> | undefined
+}
+
+/** Ask the browser to keep the pitch when playing faster (vendor names for older Safari / Firefox). */
+function keepPitch(el: HTMLMediaElement) {
+  const e = el as HTMLMediaElement & { preservesPitch?: boolean; mozPreservesPitch?: boolean; webkitPreservesPitch?: boolean }
+  e.preservesPitch = true
+  e.mozPreservesPitch = true
+  e.webkitPreservesPitch = true
+}
 
 export class Engine {
   media: HTMLVideoElement | null = null
@@ -32,6 +49,10 @@ export class Engine {
   private sched: ReturnType<typeof setInterval> | undefined
   private playing = false
   private rate = 1
+  /** The chosen playback speed (speed button). Normal play runs at this rate; J / K / L shuttle starts from it. */
+  private speed = 1
+  private clipUrls = new Map<string, string>()
+  private els = new Set<ElLine>()
   private virtualT = 0
   private virtualLast = 0
   private cache = new BufferCache(40)
@@ -54,6 +75,8 @@ export class Engine {
   /* ------------------------------------------------ wiring */
   attach(video: HTMLVideoElement) {
     this.media = video
+    keepPitch(video)
+    video.defaultPlaybackRate = this.speed // a reloaded source starts at the chosen speed too
     video.addEventListener('ended', this.onEnded)
     this.applyMonitor()
   }
@@ -87,6 +110,8 @@ export class Engine {
     this.stopPreview()
     this.segGain.clear()
     this.cache.clear()
+    this.clipUrls.forEach((u) => URL.revokeObjectURL(u))
+    this.clipUrls.clear()
     try {
       this.master?.disconnect()
       this.nodes.forEach((n) => (n.gain.disconnect(), n.pan.disconnect()))
@@ -121,6 +146,7 @@ export class Engine {
     if (t >= this.duration - 0.05) this.seek(0)
     this.virtualLast = performance.now()
     if (this.media?.src) {
+      keepPitch(this.media)
       this.media.playbackRate = Math.max(0.25, this.rate > 0 ? this.rate : 1)
       void this.media.play().catch(() => {})
     }
@@ -133,7 +159,7 @@ export class Engine {
   pause() {
     if (!this.playing && this.rate === 0) return
     this.playing = false
-    this.rate = 1
+    this.rate = this.speed
     this.media?.pause()
     this.mixEl?.pause()
     clearInterval(this.sched)
@@ -156,13 +182,40 @@ export class Engine {
   step(dt: number) {
     this.seek(this.time + dt)
   }
+  get playbackSpeed() {
+    return this.speed
+  }
+  /** Speed button: video, dub lines and the final mix all move to the same rate at once and stay in step. */
+  setSpeed(v: number) {
+    const s = SPEEDS.includes(v as (typeof SPEEDS)[number]) ? v : 1
+    const wasNormal = this.rate === this.speed
+    this.speed = s
+    if (this.media) this.media.defaultPlaybackRate = s
+    if (!this.playing) {
+      this.rate = s
+      return
+    }
+    if (!wasNormal) return // a J / K / L shuttle is running: it keeps its own rate until it stops
+    this.rate = s
+    if (this.media?.src) {
+      keepPitch(this.media)
+      this.media.playbackRate = s
+    }
+    this.stopSources() // lines already queued were timed for the old speed
+    this.syncMix(true)
+    if (this.ctl.s.monitor === 'dub') this.startSched()
+  }
+  /** Normal play (not a J / K / L shuttle): the dub lines are only scheduled then. */
+  private get normalRate() {
+    return this.rate === this.speed
+  }
   /** J / K / L: repeat to speed up. */
   shuttle(dir: 1 | -1 | 0) {
     if (dir === 0) return this.pause()
     let r = this.rate
     if (!this.playing) r = 0
-    if (dir > 0) r = r < 0 ? (r === -1 ? 0 : r / 2) : r === 0 ? 1 : Math.min(8, r * 2)
-    else r = r > 0 ? (r === 1 ? 0 : r / 2) : r === 0 ? -1 : Math.max(-8, r * 2)
+    if (dir > 0) r = r < 0 ? (r === -1 ? 0 : r / 2) : r === 0 ? this.speed : Math.min(8, r * 2)
+    else r = r > 0 ? (r === this.speed || r === 1 ? 0 : r / 2) : r === 0 ? -1 : Math.max(-8, r * 2)
     if (r === 0) return this.pause()
     this.rate = r
     this.stopSources()
@@ -179,7 +232,7 @@ export class Engine {
       } else this.media.pause()
     }
     this.syncMix(true)
-    if (r === 1) this.startSched()
+    if (this.normalRate) this.startSched()
     else clearInterval(this.sched)
     this.emit()
   }
@@ -271,6 +324,7 @@ export class Engine {
     if (!this.mixEl) {
       this.mixEl = new Audio(this.urls.mix)
       this.mixEl.preload = 'auto'
+      keepPitch(this.mixEl)
     }
     const el = this.mixEl
     const t = this.time
@@ -284,8 +338,8 @@ export class Engine {
       // seek stalls the element for a moment, which looks like a new gap and starts a stutter loop.
       el.currentTime = t
       el.playbackRate = base
-    } else if (!el.seeking && base === 1 && Math.abs(drift) > MIX_NUDGE_S) {
-      el.playbackRate = 1 - Math.max(-0.05, Math.min(0.05, drift * 0.25)) // ahead: slow a little; behind: catch up
+    } else if (!el.seeking && base === this.speed && Math.abs(drift) > MIX_NUDGE_S) {
+      el.playbackRate = base * (1 - Math.max(-0.05, Math.min(0.05, drift * 0.25))) // ahead: slow a little; behind: catch up
     } else {
       el.playbackRate = base
     }
@@ -310,6 +364,19 @@ export class Engine {
       }
     })
     this.sources.clear()
+    this.els.forEach((l) => this.dropEl(l))
+    this.els.clear()
+  }
+  private dropEl(l: ElLine) {
+    clearTimeout(l.timer)
+    l.el.pause()
+    l.el.removeAttribute('src')
+    try {
+      l.node?.disconnect()
+    } catch {
+      /* already disconnected */
+    }
+    this.els.delete(l)
   }
   private trackNode(id: string): TrackNode {
     let n = this.nodes.get(id)
@@ -350,6 +417,7 @@ export class Engine {
         const u = await api.get<{ url: string }>(`/projects/${this.ctl.pid}/segments/${seg.id}/audio-url`, { params: fp, signal: this.ac.signal, quiet: true })
         const res = await fetch(u.url, { signal: this.ac.signal })
         const ab = await res.arrayBuffer()
+        this.keepClipUrl(key, new Blob([ab], { type: res.headers.get('content-type') || 'audio/wav' })) // copied before decoding empties the buffer
         const buf = await getAudioContext().decodeAudioData(ab)
         this.cache.set(key, buf)
         return buf
@@ -363,8 +431,56 @@ export class Engine {
     this.inflight.set(key, p)
     return p
   }
+  /** A local copy of each clip for the audio-element path; at most as many as the decoded-clip cache keeps. */
+  private keepClipUrl(key: string, blob: Blob) {
+    const old = this.clipUrls.get(key)
+    if (old) URL.revokeObjectURL(old)
+    this.clipUrls.delete(key)
+    this.clipUrls.set(key, URL.createObjectURL(blob))
+    while (this.clipUrls.size > 40) {
+      const [k, u] = this.clipUrls.entries().next().value as [string, string]
+      URL.revokeObjectURL(u)
+      this.clipUrls.delete(k)
+    }
+  }
+  /**
+   * Faster than 1x, a decoded clip would play higher (chipmunk voice): play the line through an audio element instead,
+   * which keeps the pitch. It starts when the video clock reaches the line, at the offset the clock shows then.
+   */
+  private scheduleEl(seg: Segment, epoch: number) {
+    const fp = fxParams(seg.fx)
+    const url = this.clipUrls.get(`${seg.id}:${seg.active_audio_id}:${fp.pitch}:${fp.tempo}:${fp.bass}:${fp.treble}`)
+    if (!url) return false
+    const ctx = getAudioContext()
+    const el = new Audio(url)
+    el.preload = 'auto'
+    keepPitch(el)
+    const line: ElLine = { el, node: null, timer: undefined }
+    try {
+      line.node = ctx.createMediaElementSource(el)
+      const g = ctx.createGain()
+      g.gain.value = dbToGain(seg.gain_db || 0)
+      line.node.connect(g)
+      g.connect(this.trackNode(seg.track_id ?? '_none').gain)
+      this.segGain.set(seg.id, g)
+    } catch {
+      return false
+    }
+    this.els.add(line)
+    const start = () => {
+      if (epoch !== this.epoch || !this.playing) return this.dropEl(line)
+      const offset = Math.max(0, this.time - seg.start)
+      if (isFinite(el.duration) && offset >= el.duration) return this.dropEl(line)
+      el.playbackRate = this.speed
+      el.currentTime = offset
+      void el.play().catch(() => this.dropEl(line))
+    }
+    el.onended = () => this.dropEl(line)
+    line.timer = setTimeout(start, Math.max(0, ((seg.start - this.time) / this.speed) * 1000))
+    return true
+  }
   private schedule() {
-    if (!this.playing || this.ctl.s.monitor !== 'dub' || this.rate !== 1) return
+    if (!this.playing || this.ctl.s.monitor !== 'dub' || !this.normalRate) return
     const t = this.time
     const ctx = getAudioContext()
     const epoch = this.epoch
@@ -383,16 +499,18 @@ export class Engine {
       this.scheduled.add(key)
       void this.buffer(seg).then((buf) => {
         if (!buf || epoch !== this.epoch || !this.playing) return
+        if (this.speed !== 1 && this.scheduleEl(seg, epoch)) return
         const now = this.time
         const offset = Math.max(0, now - seg.start)
         if (offset >= buf.duration) return
         const src = ctx.createBufferSource()
         src.buffer = buf
+        src.playbackRate.value = this.speed // only differs from 1 if the audio-element path was not possible
         const g = ctx.createGain()
         g.gain.value = dbToGain(seg.gain_db || 0)
         src.connect(g)
         g.connect(this.trackNode(seg.track_id ?? '_none').gain)
-        const when = ctx.currentTime + Math.max(0, seg.start - now)
+        const when = ctx.currentTime + Math.max(0, seg.start - now) / this.speed
         src.start(when, offset)
         this.sources.add(src)
         this.segGain.set(seg.id, g)

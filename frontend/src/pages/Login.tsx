@@ -13,6 +13,11 @@ export default function Login() {
   const [password, setPassword] = useState('')
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
+  // Both boxes start read-only, so Chrome cannot fill a saved login into them when the page opens.
+  // The first click, tap or Tab into either box unlocks both: Chrome then shows its list of saved
+  // logins, and picking one fills the email and the password together.
+  const [locked, setLocked] = useState(true)
+  const unlock = () => setLocked(false)
   if (user) return <Navigate to={user.role === 'linguist' ? '/work' : (loc.state?.from ?? '/')} replace />
   const submit = async (e: FormEvent) => {
     e.preventDefault()
@@ -43,10 +48,32 @@ export default function Login() {
         </div>
         <p className="mt-0 text-muted">Sign in to continue.</p>
         <Field label="Email" htmlFor="email">
-          <input id="email" className="kt-input" type="email" autoComplete="username" required autoFocus value={email} onChange={(e) => setEmail(e.target.value)} />
+          <input
+            id="email"
+            className="kt-input"
+            type="email"
+            autoComplete="username"
+            required
+            readOnly={locked}
+            onPointerDown={unlock}
+            onFocus={unlock}
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+          />
         </Field>
         <Field label="Password" htmlFor="password">
-          <input id="password" className="kt-input" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} />
+          <input
+            id="password"
+            className="kt-input"
+            type="password"
+            autoComplete="current-password"
+            required
+            readOnly={locked}
+            onPointerDown={unlock}
+            onFocus={unlock}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
         </Field>
         {err && (
           <div role="alert" className="mb-3 text-danger">

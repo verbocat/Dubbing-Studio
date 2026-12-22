@@ -49,6 +49,8 @@ export interface StudioState {
   save: { status: SaveStatus; pending: number }
   conflict: Conflict | null
   jobsRunning: number
+  /** the step the running job is on (from live events), '' when none */
+  jobStep: string
   findOpen: 'find' | 'replace' | null
   canUndo: boolean
   canRedo: boolean
@@ -81,6 +83,7 @@ export const initialState = (): StudioState => ({
   save: { status: 'idle', pending: 0 },
   conflict: null,
   jobsRunning: 0,
+  jobStep: '',
   findOpen: null,
   canUndo: false,
   canRedo: false,
@@ -94,13 +97,67 @@ const PATCH_KEYS: (keyof PatchFields)[] = ['translation', 'start', 'end', 'speak
 const MIN_LEN = 0.1
 const FAR_APART_S = 5
 
+/** The line's audio before an edit. If the edit is undone and that audio is still the line's take, it is used again (free). */
+interface AudioWas {
+  id: string | null
+  stale: boolean
+}
+interface EditItem {
+  segId: string
+  before: PatchFields
+  after: PatchFields
+  audio?: AudioWas
+}
+/** One line's take before and after a voice generation (or a take switch). `after` is read when first undone. */
+interface TakeItem {
+  segId: string
+  before: string | null
+  beforeStale: boolean
+  after?: string | null
+}
 interface HistoryEntry {
   segId: string
   before: PatchFields
   after: PatchFields
   ts: number
+  audio?: AudioWas
   /** a split or a merge: undoing a split merges the two lines again, undoing a merge splits them where they met */
   op?: { kind: 'split' | 'merge'; at: number; /** the earlier line's end before a join, put back when the join is undone */ firstEnd?: number }
+  /** one change to many lines at once (batch tweaks, replace all, apply a voice to many lines) */
+  items?: EditItem[]
+  /** new audio from the voice service (paid), or a take switch */
+  takes?: TakeItem[]
+  label?: string
+}
+
+/** Edits after which the server marks a line's audio out of date (see AUDIO_INVALIDATING in the backend). */
+const AUDIO_KEYS: (keyof PatchFields)[] = ['translation', 'voice_override_id', 'speed', 'delivery', 'start', 'end', 'kind', 'speaker_id']
+/** Which line fields a batch action changes, so it can be undone. */
+const BULK_KEYS: Record<string, (keyof PatchFields)[]> = {
+  gain: ['gain_db'],
+  fx: ['fx'],
+  acting: ['delivery'],
+  delivery: ['delivery'],
+  voice: ['voice_override_id'],
+  track: ['track_id'],
+  kind: ['kind'],
+}
+const pick = (s: Segment, keys: (keyof PatchFields)[]): PatchFields => {
+  const o: PatchFields = {}
+  for (const k of keys) (o as any)[k] = (s as any)[k]
+  return o
+}
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+const nLines = (n: number) => `${n} line${n === 1 ? '' : 's'}`
+
+const BULK_LABEL: Record<string, string> = {
+  gain: 'the volume change',
+  fx: 'the voice tweaks',
+  acting: 'the acting change',
+  delivery: 'the delivery change',
+  voice: 'the voice change',
+  track: 'the track move',
+  kind: 'the line kind change',
 }
 
 export const sortSegs = (a: Segment[]) => [...a].sort((x, y) => x.start - y.start || x.end - y.end)
@@ -325,15 +382,14 @@ export class StudioController {
       const before: PatchFields = {}
       for (const k of Object.keys(clean) as (keyof PatchFields)[]) (before as any)[k] = (seg as any)[k]
       const last = this.undoStack[this.undoStack.length - 1]
-      if (last && last.segId === id && Date.now() - last.ts < 1200 && Object.keys(last.after).join() === Object.keys(clean).join()) {
+      if (last && !last.op && !last.items && !last.takes && last.segId === id && Date.now() - last.ts < 1200 && Object.keys(last.after).join() === Object.keys(clean).join()) {
         last.after = { ...last.after, ...clean }
         last.ts = Date.now()
+        this.redoStack = []
+        this.syncUndo()
       } else {
-        this.undoStack.push({ segId: id, before, after: clean, ts: Date.now() })
-        if (this.undoStack.length > 200) this.undoStack.shift()
+        this.pushHistory({ segId: id, before, after: clean, ts: Date.now(), audio: { id: seg.active_audio_id, stale: seg.audio_stale } })
       }
-      this.redoStack = []
-      this.syncUndo()
     }
     this.replaceSegment(this.applyFields(seg, clean))
     const prev = this.pending.get(id) ?? {}
@@ -430,27 +486,164 @@ export class StudioController {
   }
 
   /* ------------------------------------------------ undo / redo (this browser session) */
+  private histBusy = false
   private syncUndo() {
     this.set({ canUndo: this.undoStack.length > 0, canRedo: this.redoStack.length > 0 })
   }
-  undo = () => {
-    const e = this.undoStack.pop()
-    if (!e) return
-    if (e.op) return void this.runOp(e, 'undo')
-    this.redoStack.push(e)
-    this.queuePatch(e.segId, e.before, { noHistory: true })
-    this.syncUndo()
-  }
-  redo = () => {
-    const e = this.redoStack.pop()
-    if (!e) return
-    if (e.op) return void this.runOp(e, 'redo')
+  private pushHistory(e: HistoryEntry) {
     this.undoStack.push(e)
-    this.queuePatch(e.segId, e.after, { noHistory: true })
+    if (this.undoStack.length > 200) this.undoStack.shift()
+    this.redoStack = []
     this.syncUndo()
   }
-  /** Undo or redo a split / merge on the server. The entry only changes sides once the server has done it. */
-  private async runOp(e: HistoryEntry, dir: 'undo' | 'redo') {
+  undo = () => void this.step('undo')
+  redo = () => void this.step('redo')
+  /** One undo or redo. The entry only moves to the other stack once it really happened (and the user said yes, for audio). */
+  private async step(dir: 'undo' | 'redo') {
+    if (this.histBusy) return
+    const from = dir === 'undo' ? this.undoStack : this.redoStack
+    const e = from.pop()
+    if (!e) return
+    this.histBusy = true
+    let ok: boolean
+    try {
+      if (e.op) ok = await this.runOp(e, dir)
+      else if (e.takes) ok = await this.runTakes(e, dir)
+      else ok = await this.runEdit(e, dir)
+    } catch {
+      ok = false
+    } finally {
+      this.histBusy = false
+    }
+    const to = dir === 'undo' ? this.redoStack : this.undoStack
+    ;(ok ? to : from).push(e)
+    this.syncUndo()
+  }
+
+  /** Field edits (one line, or a batch). Undo also puts back the audio the line had, when that take is still in use: free. */
+  private async runEdit(e: HistoryEntry, dir: 'undo' | 'redo'): Promise<boolean> {
+    const items: EditItem[] = e.items ?? [{ segId: e.segId, before: e.before, after: e.after, audio: e.audio }]
+    for (const it of items) this.queuePatch(it.segId, dir === 'undo' ? it.before : it.after, { noHistory: true })
+    if (e.items) toast.success(`${dir === 'undo' ? 'Undone' : 'Redone'}: ${e.label ?? 'batch change'} (${nLines(items.length)}).`)
+    if (dir !== 'undo') return true
+    const back = items.filter((it) => it.audio?.id && !it.audio.stale && AUDIO_KEYS.some((k) => k in it.before))
+    if (!back.length) return true
+    await this.settle()
+    let n = 0
+    for (const it of back) {
+      const s = this.seg(it.segId)
+      if (s && s.audio_stale && s.active_audio_id === it.audio!.id && (await this.activateTake(it.segId, it.audio!.id!))) n++
+    }
+    if (n) this.scheduleRemix()
+    return true
+  }
+
+  /** New audio from the voice service. Undo / redo switch between the takes that already exist, after asking. */
+  private async runTakes(e: HistoryEntry, dir: 'undo' | 'redo'): Promise<boolean> {
+    const takes = e.takes!
+    const busy = takes.some((t) => {
+      const s = this.seg(t.segId)
+      return s && (s.activity === 'voicing' || (this.s.jobsRunning > 0 && s.audio_stale && t.after === undefined))
+    })
+    if (busy) {
+      toast.info('The new audio is still being made. Undo it once it is ready.')
+      return false
+    }
+    for (const t of takes) {
+      if (t.after !== undefined) continue
+      const s = this.seg(t.segId)
+      const now = s?.has_audio ? s.active_audio_id : null
+      t.after = now && now !== t.before ? now : null // null: no new take was made (for example the generation failed)
+    }
+    const label = e.label ?? 'new audio'
+    if (dir === 'undo') {
+      const can = takes.filter((t) => t.before && t.after)
+      if (!can.length) {
+        await confirm({ title: 'Nothing to undo here', body: `There is no earlier take to go back to for ${label}. Nothing was changed.`, confirmLabel: 'OK' })
+        return true
+      }
+      const none = takes.length - can.length
+      const ok = await confirm({
+        title: `Undo ${label}?`,
+        body:
+          `${nLines(can.length)} go${can.length === 1 ? 'es' : ''} back to the audio take ${can.length === 1 ? 'it' : 'they'} had before. ` +
+          'The new take is kept, so Redo brings it back. No new audio is generated and nothing is charged.' +
+          (none ? ` ${nLines(none)} had no earlier take and keep${none === 1 ? 's' : ''} the current audio.` : ''),
+        confirmLabel: 'Undo audio',
+      })
+      if (!ok) return false
+      await this.settle()
+      let n = 0
+      for (const t of can) if (await this.activateTake(t.segId, t.before!, t.beforeStale)) n++
+      if (n) {
+        this.scheduleRemix()
+        toast.success(`Earlier audio is back on ${nLines(n)}.`)
+      }
+      return n > 0
+    }
+    const can = takes.filter((t) => t.after)
+    const missing = takes.filter((t) => !t.after)
+    if (missing.length && !can.length) {
+      const ok = await confirm({
+        title: `Generate ${nLines(missing.length)} again?`,
+        body: 'There is no newer take saved to bring back, so redo means making the audio again with the voice service. This costs money.',
+        confirmLabel: 'Generate again (paid)',
+      })
+      if (!ok) return false
+      await this.regenerate(missing.map((t) => t.segId), false)
+      return true
+    }
+    const ok = await confirm({
+      title: `Redo ${label}?`,
+      body:
+        `${nLines(can.length)} switch${can.length === 1 ? 'es' : ''} back to the newer audio take. No new audio is generated and nothing is charged.` +
+        (missing.length ? ` ${nLines(missing.length)} had no newer take and stay${missing.length === 1 ? 's' : ''} as ${missing.length === 1 ? 'it is' : 'they are'}.` : ''),
+      confirmLabel: 'Redo audio',
+    })
+    if (!ok) return false
+    await this.settle()
+    let n = 0
+    for (const t of can) if (await this.activateTake(t.segId, t.after!)) n++
+    if (n) {
+      this.scheduleRemix()
+      toast.success(`Newer audio is back on ${nLines(n)}.`)
+    }
+    return n > 0
+  }
+
+  /** Wait until every queued edit has reached the server (at most about 5 s). */
+  private async settle() {
+    for (let i = 0; i < 50 && (this.flushing || this.pending.size); i++) {
+      await this.flushNow()
+      if (this.flushing || this.pending.size) await new Promise((r) => setTimeout(r, 100))
+    }
+  }
+
+  /** Make an existing take the line's audio. Free: nothing is generated. */
+  private async activateTake(segId: string, audioId: string, stale = false): Promise<boolean> {
+    try {
+      const out = await api.post<Segment>(`/projects/${this.pid}/segments/${segId}/takes/${audioId}/activate`, stale ? { stale: true } : {}, { signal: this.ac.signal })
+      this.replaceSegment(out)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** The user picked another take of a line (Takes list). Undoable. */
+  async switchTake(segId: string, audioId: string): Promise<boolean> {
+    await this.settle()
+    const s = this.seg(segId)
+    if (!s) return false
+    const was = { id: s.active_audio_id, stale: s.audio_stale }
+    if (!(await this.activateTake(segId, audioId))) return false
+    this.pushHistory({ segId, before: {}, after: {}, ts: Date.now(), takes: [{ segId, before: was.id, beforeStale: was.stale, after: audioId }], label: 'the take switch' })
+    this.scheduleRemix()
+    return true
+  }
+
+  /** Undo or redo a split / merge on the server. */
+  private async runOp(e: HistoryEntry, dir: 'undo' | 'redo'): Promise<boolean> {
     const op = e.op!
     const doSplit = (op.kind === 'split') !== (dir === 'undo') // undoing a split is a merge, undoing a merge is a split
     const msg = dir === 'undo' ? (op.kind === 'split' ? 'Split undone: the lines are one again.' : 'Merge undone: the line is split again.') : (op.kind === 'split' ? 'Line split again.' : 'Lines merged again.')
@@ -459,9 +652,86 @@ export class StudioController {
       // a join of far-apart lines is undone by a split at the later line's start; the earlier line must end where it used to
       this.queuePatch(e.segId, { end: op.firstEnd } as PatchFields, { noHistory: true, immediate: true })
     }
-    const [done, back] = dir === 'undo' ? [this.redoStack, this.undoStack] : [this.undoStack, this.redoStack]
-    ;(ok ? done : back).push(e)
-    this.syncUndo()
+    return ok
+  }
+
+  /** Mark lines as getting new audio right away, before the server's job list says so. */
+  private markVoicing(ids: string[]) {
+    const set = new Set(ids)
+    this.set((s) => ({ segments: s.segments.map((x) => (set.has(x.id) ? { ...x, activity: 'voicing' as const, audio_stale: true } : x)) }))
+  }
+  private takesOf(ids: string[]): TakeItem[] {
+    return ids.flatMap((id) => {
+      const s = this.seg(id)
+      return s ? [{ segId: id, before: s.has_audio ? s.active_audio_id : null, beforeStale: s.audio_stale }] : []
+    })
+  }
+
+  /** Several lines changed in one go (for example Replace all). One undo step. */
+  patchMany(changes: { id: string; fields: PatchFields }[], label: string) {
+    const items: EditItem[] = []
+    for (const c of changes) {
+      const s = this.seg(c.id)
+      if (!s) continue
+      items.push({ segId: c.id, before: pick(s, Object.keys(c.fields) as (keyof PatchFields)[]), after: c.fields, audio: { id: s.active_audio_id, stale: s.audio_stale } })
+      this.queuePatch(c.id, c.fields, { noHistory: true })
+    }
+    if (items.length) this.pushHistory({ segId: items[0].segId, before: {}, after: {}, ts: Date.now(), items, label })
+  }
+
+  /** A batch action on the server (POST /segments/bulk) that can be undone. Values before are kept, values after are read back. */
+  async bulk<T extends { count: number; job_id?: string | null }>(target: { ids?: string[]; speaker_id?: string }, action: string, value?: unknown, label?: string, o: { join?: boolean } = {}): Promise<T | null> {
+    await this.settle()
+    const hit = this.s.segments.filter((s) => (target.speaker_id ? s.speaker_id === target.speaker_id : !!target.ids?.includes(s.id)))
+    const takes = action === 'regenerate' ? this.takesOf(hit.filter((s) => s.translation.trim()).map((s) => s.id)) : []
+    const r = await this.post<T>('/segments/bulk', { ...target, action, value })
+    if (!r) return null
+    if (action === 'regenerate') {
+      if (r.job_id) this.set((s) => ({ jobsRunning: s.jobsRunning + 1 }))
+      this.markVoicing(takes.map((t) => t.segId))
+      if (takes.length) this.pushHistory({ segId: takes[0].segId, before: {}, after: {}, ts: Date.now(), takes, label: label ?? `the new audio for ${nLines(takes.length)}` })
+      return r
+    }
+    const keys = BULK_KEYS[action]
+    if (!keys || !hit.length) return r
+    try {
+      const fresh = await this.fetchSegments()
+      const byId = new Map(fresh.map((x) => [x.id, x]))
+      const items: EditItem[] = []
+      for (const old of hit) {
+        const now = byId.get(old.id)
+        if (!now) continue
+        const before = pick(old, keys)
+        const after = pick(now, keys)
+        if (!same(before, after)) items.push({ segId: old.id, before, after, audio: { id: old.active_audio_id, stale: old.audio_stale } })
+      }
+      this.replaceSegments(fresh.filter((x) => hit.some((h) => h.id === x.id)))
+      const last = this.undoStack[this.undoStack.length - 1]
+      if (items.length && o.join && last?.items && last.label === label && Date.now() - last.ts < 10000) last.items.push(...items) // one Apply button, one undo step
+      else if (items.length) this.pushHistory({ segId: items[0].segId, before: {}, after: {}, ts: Date.now(), items, label: label ?? BULK_LABEL[action] ?? 'batch change' })
+    } catch {
+      /* the change is saved; only its undo step is missing */
+    }
+    return r
+  }
+
+  /** Replace a line's text from the Script tab, optionally making new audio. Both steps can be undone. */
+  async applyScript(id: string, text: string, regenerate: boolean): Promise<boolean> {
+    await this.settle()
+    const seg = this.seg(id)
+    if (!seg) return false
+    const r = await api.post<Segment & { job_id?: string }>(`/projects/${this.pid}/segments/${id}/script/apply`, { text, revision: seg.revision, regenerate }).catch(() => null)
+    if (!r) return false
+    this.replaceSegment(r)
+    if (r.translation !== seg.translation) {
+      this.pushHistory({ segId: id, before: { translation: seg.translation }, after: { translation: r.translation }, ts: Date.now(), audio: { id: seg.active_audio_id, stale: seg.audio_stale } })
+    }
+    if (regenerate) {
+      this.set((s) => ({ jobsRunning: s.jobsRunning + 1 }))
+      this.pushHistory({ segId: id, before: {}, after: {}, ts: Date.now(), takes: [{ segId: id, before: r.has_audio ? r.active_audio_id : null, beforeStale: true }], label: 'the new audio' })
+      this.markVoicing([id])
+    }
+    return true
   }
 
   /* ------------------------------------------------ structural actions (immediate, server-confirmed) */
@@ -594,17 +864,51 @@ export class StudioController {
     const r = await this.post<Segment>(`/segments/${id}/request-changes`, { body })
     if (r) this.replaceSegment(r)
   }
-  async regenerate(ids: string[]) {
-    await this.flushNow()
+  /** New audio from the voice service (paid). `record` false is used by redo itself. */
+  async regenerate(ids: string[], record = true) {
+    await this.settle()
+    const done: string[] = []
+    const takes = this.takesOf(ids)
     for (const id of ids) {
       const r = await this.post<{ job_id: string }>(`/segments/${id}/regenerate`)
       if (r) {
         this.set((s) => ({ jobsRunning: s.jobsRunning + 1 }))
-        const seg = this.seg(id)
-        if (seg) this.replaceSegment({ ...seg, audio_stale: true })
+        done.push(id)
       }
     }
-    if (ids.length) toast.info('Generating voice. It will appear here when ready.')
+    this.markVoicing(done)
+    const t = takes.filter((x) => done.includes(x.segId))
+    if (record && t.length) this.pushHistory({ segId: t[0].segId, before: {}, after: {}, ts: Date.now(), takes: t, label: t.length === 1 ? 'the new audio' : `the new audio for ${nLines(t.length)}` })
+    if (done.length) toast.info('Generating voice. It will appear here when ready.')
+  }
+  /** Give a speaker a voice for all their lines (the suggested one when voiceId is not given); with regenerate their lines are
+   * voiced again in one job (paid). One undo step brings the old audio back. */
+  async applySpeakerVoice(speakerId: string, o: { voiceId?: string; regenerate: boolean }): Promise<{ count: number; job_id: string | null } | null> {
+    await this.settle()
+    const ids = o.regenerate ? this.s.segments.filter((x) => x.speaker_id === speakerId && x.translation.trim() && x.kind !== 'effort_non_speech').map((x) => x.id) : []
+    const takes = this.takesOf(ids)
+    const r = await this.post<{ count: number; job_id: string | null }>(`/speakers/${speakerId}/apply-voice`, { voice_id: o.voiceId, regenerate: o.regenerate })
+    if (!r) return null
+    if (r.job_id) {
+      this.set((s) => ({ jobsRunning: s.jobsRunning + 1 }))
+      this.markVoicing(ids)
+      if (takes.length) this.pushHistory({ segId: takes[0].segId, before: {}, after: {}, ts: Date.now(), takes, label: `the new audio for ${nLines(takes.length)}` })
+    }
+    await this.reloadSpeakers()
+    this.refreshSegments()
+    return r
+  }
+  /** Regenerate every line whose audio is out of date (Batch dialog). */
+  async regenerateStale(): Promise<number | null> {
+    await this.settle()
+    const ids = this.s.segments.filter((x) => x.audio_stale && x.translation.trim() && x.kind !== 'effort_non_speech').map((x) => x.id)
+    const takes = this.takesOf(ids)
+    const r = await this.post<{ count: number; job_id: string | null }>('/regenerate-stale')
+    if (!r) return null
+    if (r.job_id) this.set((s) => ({ jobsRunning: s.jobsRunning + 1 }))
+    this.markVoicing(ids)
+    if (takes.length) this.pushHistory({ segId: takes[0].segId, before: {}, after: {}, ts: Date.now(), takes, label: `the new audio for ${nLines(takes.length)}` })
+    return r.count
   }
   async lockToggle(id: string) {
     const r = await this.post<{ locked: boolean }>(`/segments/${id}/pin`, {})

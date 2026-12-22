@@ -112,10 +112,11 @@ export function BatchTweaks({ ids, speakerId }: { ids?: string[]; speakerId?: st
   const apply = async () => {
     setBusy(true)
     try {
-      if (draft.gain !== undefined && !(await ctl.post('/segments/bulk', { ...target(ids, speakerId), action: 'gain', value: { value: draft.gain } }))) return
+      const label = 'the batch tweaks'
+      if (draft.gain !== undefined && !(await ctl.bulk(target(ids, speakerId), 'gain', { value: draft.gain }, label))) return
       const fx: Record<string, number> = {}
       for (const k of FX_KEYS) if (draft[k] !== undefined) fx[k] = draft[k] as number
-      if (Object.keys(fx).length && !(await ctl.post('/segments/bulk', { ...target(ids, speakerId), action: 'fx', value: fx }))) return
+      if (Object.keys(fx).length && !(await ctl.bulk(target(ids, speakerId), 'fx', fx, label, { join: draft.gain !== undefined }))) return
       const d = draft
       finish('Applied to', (s) => ({ ...s, gain_db: d.gain ?? s.gain_db, fx: { ...(s.fx ?? {}), ...fx } }))
       setDraft({})
@@ -126,8 +127,9 @@ export function BatchTweaks({ ids, speakerId }: { ids?: string[]; speakerId?: st
   const clear = async () => {
     setBusy(true)
     try {
-      if (!(await ctl.post('/segments/bulk', { ...target(ids, speakerId), action: 'fx', value: { reset: true } }))) return
-      if (!(await ctl.post('/segments/bulk', { ...target(ids, speakerId), action: 'gain', value: { value: 0 } }))) return
+      const label = 'removing the tweaks'
+      if (!(await ctl.bulk(target(ids, speakerId), 'fx', { reset: true }, label))) return
+      if (!(await ctl.bulk(target(ids, speakerId), 'gain', { value: 0 }, label, { join: true }))) return
       finish('Removed the tweaks from', (s) => ({ ...s, gain_db: 0, fx: {} }))
       setDraft({})
     } finally {
@@ -181,9 +183,8 @@ export function BatchActing({ ids, speakerId }: { ids?: string[]; speakerId?: st
     if (!(await confirm({ title: `Generate ${lines(count)} again?`, body: 'The voice is asked to act differently, so each line gets new audio from the voice service. This may cost money.', confirmLabel: 'Apply and regenerate' }))) return
     setBusy(true)
     try {
-      if (!(await ctl.post('/segments/bulk', { ...target(ids, speakerId), action: 'acting', value }))) return
-      const r = await ctl.post<{ count: number; job_id: string | null }>('/segments/bulk', { ...target(ids, speakerId), action: 'regenerate' })
-      if (r?.job_id) ctl.set((s) => ({ jobsRunning: s.jobsRunning + 1 }))
+      if (!(await ctl.bulk(target(ids, speakerId), 'acting', value))) return
+      const r = await ctl.bulk<{ count: number; job_id: string | null }>(target(ids, speakerId), 'regenerate')
       ctl.refreshSegments()
       toast.success(`Generating ${lines(r?.count ?? 0)}.`)
       setV({ intensity: '', pace: '', volume: '' })

@@ -1,8 +1,9 @@
 import { useMemo, useState } from 'react'
 import { Eye, EyeOff, Star } from 'lucide-react'
 import { api } from '../lib/api'
+import { serviceLabel } from '../lib/brand'
 import { useFetch } from '../lib/hooks'
-import type { Page, Project, Voice } from '../lib/types'
+import type { Language, Page, Project, Voice } from '../lib/types'
 import { Button, Field, Tabs } from '../components/ui'
 import { toast } from '../state/ui'
 import { useAuth } from '../state/auth'
@@ -97,6 +98,7 @@ function TtsLab() {
   const { data: conn } = useFetch<ConnectorsOut>('/admin/connectors')
   const [text, setText] = useState('')
   const [lang, setLang] = useState('hi')
+  const { data: langs } = useFetch<{ items: Language[] }>('/languages')
   const [picked, setPicked] = useState<string[]>([])
   const [provider, setProvider] = useState('')
   const [emotions, setEmotions] = useState('neutral')
@@ -112,7 +114,7 @@ function TtsLab() {
         r.results.map((x, i) => ({
           key: `${i}`,
           label: `${x.voice}${x.variant?.emotion ? ` (${x.variant.emotion})` : ''}`,
-          detail: x.provider ?? '',
+          detail: serviceLabel(x.provider),
           urls: x.url ? [{ name: 'Audio', url: x.url }] : [],
           error: x.error,
           meta: x.url ? `${x.duration?.toFixed(1)} s, ${x.latency_ms} ms, about $${x.est_cost_usd}` : '',
@@ -127,20 +129,28 @@ function TtsLab() {
   return (
     <div>
       <Field label="Line to speak" htmlFor="lab-text">
-        <textarea id="lab-text" lang="hi" className="kt-textarea deva" value={text} onChange={(e) => setText(e.target.value)} maxLength={400} />
+        <textarea id="lab-text" lang={lang} dir="auto" className="kt-textarea deva" value={text} onChange={(e) => setText(e.target.value)} maxLength={400} />
       </Field>
       <div className="grid gap-3 sm:grid-cols-3">
         <Field label="Language" htmlFor="lab-l">
           <select id="lab-l" className="kt-select" value={lang} onChange={(e) => setLang(e.target.value)}>
-            <option value="hi">Hindi</option>
-            <option value="en">English</option>
+            {(langs?.items ?? [
+              { code: 'hi', name: 'Hindi' },
+              { code: 'en', name: 'English' },
+            ]).map((l) => (
+              <option key={l.code} value={l.code}>
+                {l.name}
+              </option>
+            ))}
           </select>
         </Field>
         <Field label="Provider" htmlFor="lab-p">
           <select id="lab-p" className="kt-select" value={provider} onChange={(e) => setProvider(e.target.value)}>
-            <option value="">Active provider</option>
+            <option value="">Active voice engine</option>
             {providers.map((p) => (
-              <option key={p}>{p}</option>
+              <option key={p} value={p}>
+                {serviceLabel(p)}
+              </option>
             ))}
           </select>
         </Field>
@@ -184,7 +194,7 @@ function SepLab() {
       setCards(
         r.results.map((x, i) => ({
           key: `${i}`,
-          label: x.connector,
+          label: x.label ?? serviceLabel(x.connector),
           detail: x.device ?? '',
           urls: x.vocals_url ? [{ name: 'Voice', url: x.vocals_url }, { name: 'Background', url: x.background_url }] : [],
           error: x.error,
@@ -223,7 +233,7 @@ function SepLab() {
           {avail.map((a) => (
             <label key={a} className={`kt-btn sm ${picked.includes(a) ? 'primary' : ''}`}>
               <input type="checkbox" className="sr-only" checked={picked.includes(a)} onChange={(e) => setPicked((p) => (e.target.checked ? [...p, a].slice(0, 4) : p.filter((x) => x !== a)))} />
-              {a}
+              {serviceLabel(a)}
             </label>
           ))}
         </div>

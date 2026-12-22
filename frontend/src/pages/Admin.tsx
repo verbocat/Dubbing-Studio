@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Plus, Power } from 'lucide-react'
 import { api } from '../lib/api'
+import { serviceLabel } from '../lib/brand'
 import { useFetch } from '../lib/hooks'
 import type { Page, Role, User } from '../lib/types'
 import { Button, Empty, ErrorNote, Field, Modal, Skeleton, Tabs } from '../components/ui'
@@ -115,7 +116,7 @@ function Users() {
 }
 
 interface Conn {
-  health: { kind: string; name: string; ok: boolean; detail?: string }[]
+  health: { kind: string; name: string; label?: string; ok: boolean; detail?: string }[]
   kinds: { kind: string; active: string; available: string[] }[]
   runtime: { daily_budget_usd: number; project_budget_usd: number; kill_switch: boolean; workspace_consent: boolean }
   spend_today: number
@@ -177,15 +178,15 @@ function Connectors() {
         </label>
       </section>
       <section className="kt-card p-4">
-        <h2 className="mt-0 text-base font-semibold">Connector health</h2>
+        <h2 className="mt-0 text-base font-semibold">Service health</h2>
         <ul className="m-0 list-none p-0">
           {data.health.map((h) => (
             <li key={h.kind} className="flex flex-wrap items-center gap-3 border-b border-s3 py-2">
               <span className={`kt-badge ${h.ok ? 'ok' : 'bad'}`}>{h.ok ? 'healthy' : 'problem'}</span>
               <strong className="w-28">{h.kind}</strong>
-              <span>{h.name}</span>
+              <span>{h.label ?? serviceLabel(h.name)}</span>
               <span className="text-xs text-muted">{h.detail}</span>
-              <span className="ml-auto text-xs text-faint">available: {data.kinds.find((k) => k.kind === h.kind)?.available.join(', ')}</span>
+              <span className="ml-auto text-xs text-faint">available: {data.kinds.find((k) => k.kind === h.kind)?.available.map(serviceLabel).join(', ')}</span>
             </li>
           ))}
         </ul>
@@ -195,22 +196,110 @@ function Connectors() {
 }
 
 interface Usage {
-  by_connector: { connector: string; calls: number; cost_usd: number; avg_latency_ms: number }[]
+  by_connector: { connector: string; label?: string; calls: number; cost_usd: number; avg_latency_ms: number }[]
   by_status: Record<string, number>
-  by_day: { day: string; cost_usd: number }[]
-  by_project: { project_id: string; cost_usd: number }[]
+  by_day: { day: string; cost_usd: number; calls: number }[]
+  by_project: { project_id: string; name?: string; cost_usd: number }[]
+  total_usd?: number
+  today_usd?: number
   budget: { daily: number; project: number; spent_today: number }
+}
+
+const dayLabel = (day: string, long = false) =>
+  new Date(`${day}T00:00:00`).toLocaleDateString(undefined, long ? { weekday: 'short', day: 'numeric', month: 'short' } : { day: 'numeric', month: 'short' })
+
+const axisUsd = (t: number) => (t === 0 ? '$0' : t >= 10 ? `$${t.toFixed(0)}` : `$${t.toFixed(2)}`)
+
+/** "Nice" top of the y axis so the gridlines land on round amounts. */
+function niceMax(v: number): number {
+  if (v <= 0) return 1
+  const p = 10 ** Math.floor(Math.log10(v))
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p
+  return 10 * p
+}
+
+function CostChart({ days }: { days: Usage['by_day'] }) {
+  const [hover, setHover] = useState<number | null>(null)
+  const top = niceMax(Math.max(0, ...days.map((d) => d.cost_usd)))
+  const ticks = [top, top / 2, 0]
+  const every = Math.max(1, Math.ceil(days.length / 10)) // at most about 10 date labels under the bars
+  const h = hover !== null ? days[hover] : null
+  return (
+    <div className="pt-3">
+      <div className="flex gap-2">
+        <div className="relative h-40 w-14 shrink-0 text-right text-xs text-faint" aria-hidden>
+          {ticks.map((t, i) => (
+            <span key={i} className="absolute right-0 -translate-y-1/2" style={{ top: `${(i / (ticks.length - 1)) * 100}%` }}>
+              {axisUsd(t)}
+            </span>
+          ))}
+        </div>
+        <div className="relative h-40 flex-1" role="img" aria-label={`Bar chart of cost per day, highest ${usd(Math.max(0, ...days.map((d) => d.cost_usd)))}`}>
+          {ticks.map((_, i) => (
+            <div key={i} className="absolute inset-x-0 border-t border-s4" style={{ top: `${(i / (ticks.length - 1)) * 100}%` }} aria-hidden />
+          ))}
+          <div className="absolute inset-0 flex items-end" onMouseLeave={() => setHover(null)}>
+            {days.map((d, i) => (
+              <div
+                key={d.day}
+                data-testid="cost-bar"
+                className="flex h-full flex-1 cursor-default flex-col justify-end px-[1px]"
+                onMouseEnter={() => setHover(i)}
+                title={`${dayLabel(d.day, true)}: ${usd(d.cost_usd)} (${d.calls} calls)`}
+              >
+                <div
+                  className={`w-full rounded-t ${hover === i ? 'bg-accent-soft' : 'bg-accent'}`}
+                  style={{ height: `${(d.cost_usd / top) * 100}%`, minHeight: d.cost_usd > 0 ? 2 : 0 }}
+                />
+              </div>
+            ))}
+          </div>
+          {h && hover !== null && (
+            <div
+              className={`pointer-events-none absolute top-0 z-10 whitespace-nowrap rounded border border-s4 bg-s2 px-2 py-1 text-xs shadow ${
+                hover / days.length > 0.75 ? '-translate-x-full' : hover / days.length < 0.25 ? '' : '-translate-x-1/2'
+              }`}
+              style={{ left: `${((hover + 0.5) / days.length) * 100}%` }}
+            >
+              <div className="font-medium">{dayLabel(h.day, true)}</div>
+              <div>
+                {usd(h.cost_usd)} <span className="text-faint">· {h.calls} calls</span>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+      <div className="ml-16 flex text-xs text-faint" aria-hidden>
+        {days.map((d, i) => (
+          <span key={d.day} className="flex-1 overflow-visible whitespace-nowrap text-center">
+            {i % every === 0 || i === days.length - 1 ? dayLabel(d.day) : ''}
+          </span>
+        ))}
+      </div>
+      <table className="sr-only">
+        <caption>Cost per day</caption>
+        <tbody>
+          {days.map((d) => (
+            <tr key={d.day}>
+              <th>{d.day}</th>
+              <td>{usd(d.cost_usd)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
 }
 
 function UsageTab() {
   const [days, setDays] = useState(14)
-  const { data, error, reload } = useFetch<Usage>('/admin/usage', { days })
+  const { data, error, reload } = useFetch<Usage>('/admin/usage', { days, tz_offset_min: -new Date().getTimezoneOffset() })
   if (error) return <ErrorNote error={error} retry={reload} />
   if (!data) return <Skeleton className="h-40" />
-  const max = Math.max(0.0001, ...data.by_day.map((d) => d.cost_usd))
+  const total = data.total_usd ?? data.by_day.reduce((a, d) => a + d.cost_usd, 0)
   return (
     <div className="space-y-4">
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-3">
         <label htmlFor="u-days">Period</label>
         <select id="u-days" className="kt-select !w-36" value={days} onChange={(e) => setDays(Number(e.target.value))}>
           {[7, 14, 30, 90].map((d) => (
@@ -219,30 +308,34 @@ function UsageTab() {
             </option>
           ))}
         </select>
-        <span className="text-muted">
-          Today {usd(data.budget.spent_today)} of {usd(data.budget.daily)} cap
+        <span className="text-muted" title="The daily cap counts the last 24 hours, not the calendar day.">
+          Last 24 hours {usd(data.budget.spent_today)} of {usd(data.budget.daily)} cap
         </span>
+      </div>
+      <div className="grid gap-3 sm:grid-cols-3">
+        <div className="kt-card p-4">
+          <div className="text-xs text-muted">Total in period</div>
+          <div className="text-xl font-semibold">{usd(total)}</div>
+        </div>
+        <div className="kt-card p-4">
+          <div className="text-xs text-muted">Today (since midnight)</div>
+          <div className="text-xl font-semibold">{usd(data.today_usd ?? 0)}</div>
+        </div>
+        <div className="kt-card p-4">
+          <div className="text-xs text-muted">Calls in period</div>
+          <div className="text-xl font-semibold">{data.by_connector.reduce((a, c) => a + c.calls, 0)}</div>
+        </div>
       </div>
       <section className="kt-card p-4" aria-label="Cost per day">
         <h2 className="mt-0 text-base font-semibold">Cost per day</h2>
-        {!data.by_day.length ? (
-          <p className="text-muted">No spend in this period.</p>
-        ) : (
-          <div className="flex h-32 items-end gap-1" role="img" aria-label="Bar chart of cost per day">
-            {data.by_day.map((d) => (
-              <div key={d.day} className="flex-1" title={`${d.day}: ${usd(d.cost_usd)}`}>
-                <div className="rounded-t bg-accent" style={{ height: `${(d.cost_usd / max) * 100}%`, minHeight: 2 }} />
-              </div>
-            ))}
-          </div>
-        )}
+        {!data.by_day.length || total <= 0 ? <p className="text-muted">No spend in this period.</p> : <CostChart days={data.by_day} />}
       </section>
       <section className="kt-card overflow-x-auto">
         <table className="w-full border-collapse text-left">
-          <caption className="p-3 text-left text-base font-semibold">By connector</caption>
+          <caption className="p-3 text-left text-base font-semibold">By service</caption>
           <thead>
             <tr className="border-b border-s4 text-xs text-muted">
-              <th className="p-3">Connector</th>
+              <th className="p-3">Service</th>
               <th className="p-3">Calls</th>
               <th className="p-3">Cost</th>
               <th className="p-3">Average time</th>
@@ -251,16 +344,41 @@ function UsageTab() {
           <tbody>
             {data.by_connector.map((c) => (
               <tr key={c.connector} className="border-b border-s3">
-                <td className="p-3">{c.connector}</td>
+                <td className="p-3">{c.label ?? serviceLabel(c.connector)}</td>
                 <td className="p-3">{c.calls}</td>
                 <td className="p-3">{usd(c.cost_usd)}</td>
                 <td className="p-3">{c.avg_latency_ms} ms</td>
               </tr>
             ))}
           </tbody>
+          {data.by_connector.length > 0 && (
+            <tfoot>
+              <tr className="font-semibold">
+                <td className="p-3">Total</td>
+                <td className="p-3">{data.by_connector.reduce((a, c) => a + c.calls, 0)}</td>
+                <td className="p-3">{usd(total)}</td>
+                <td className="p-3" />
+              </tr>
+            </tfoot>
+          )}
         </table>
         {!data.by_connector.length && <Empty title="No calls yet" />}
       </section>
+      {data.by_project.length > 0 && (
+        <section className="kt-card overflow-x-auto">
+          <table className="w-full border-collapse text-left">
+            <caption className="p-3 text-left text-base font-semibold">By project</caption>
+            <tbody>
+              {data.by_project.map((p) => (
+                <tr key={p.project_id} className="border-b border-s3">
+                  <td className="p-3">{p.name || <span className="text-faint">(deleted project)</span>}</td>
+                  <td className="p-3 text-right">{usd(p.cost_usd)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
       <section className="kt-card p-4">
         <h2 className="mt-0 text-base font-semibold">Call outcomes</h2>
         <div className="flex flex-wrap gap-2">
@@ -281,8 +399,16 @@ interface AuditRow {
   action: string
   project_id: string | null
   target: string | null
+  data?: Record<string, unknown>
+  who?: string
+  who_email?: string
+  project_name?: string
+  target_name?: string
   created_at: string
 }
+
+const when = (iso: string) => new Date(iso.endsWith('Z') || /[+-]\d\d:\d\d$/.test(iso) ? iso : iso + 'Z').toLocaleString()
+
 function Audit() {
   const [page, setPage] = useState(1)
   const [action, setAction] = useState('')
@@ -296,16 +422,38 @@ function Audit() {
       ) : (
         <div className="kt-card overflow-x-auto">
           <table className="w-full border-collapse text-left text-sm">
+            <thead>
+              <tr className="border-b border-s4 text-xs text-muted">
+                <th className="p-2">When</th>
+                <th className="p-2">Who</th>
+                <th className="p-2">Action</th>
+                <th className="p-2">Project</th>
+                <th className="p-2">What changed</th>
+              </tr>
+            </thead>
             <tbody>
               {data.items.map((r) => (
-                <tr key={r.id} className="border-b border-s3">
-                  <td className="p-2 text-muted">{ago(r.created_at)}</td>
+                <tr key={r.id} className="border-b border-s3 align-top">
+                  <td className="whitespace-nowrap p-2 text-muted" title={when(r.created_at)}>
+                    {ago(r.created_at)}
+                  </td>
+                  <td className="p-2" title={r.who_email || undefined}>
+                    {r.who ?? r.user_id ?? 'System'}
+                  </td>
                   <td className="p-2 font-medium">{r.action}</td>
-                  <td className="mono p-2 text-xs text-faint">{r.target ?? r.project_id ?? ''}</td>
+                  <td className="p-2">{r.project_name || ''}</td>
+                  <td className="p-2">
+                    <div>
+                      {r.target_name || ''}
+                      {typeof r.data?.voice_name === 'string' && <span className="text-muted"> → {r.data.voice_name}</span>}
+                    </div>
+                    {r.target && <div className="mono text-xs text-faint" title="Internal id of the changed item">{r.target}</div>}
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
+          {!data.items.length && <Empty title="No audit entries" />}
         </div>
       )}
       {data && data.total > 50 && (
@@ -336,7 +484,7 @@ export default function Admin() {
         onChange={setTab}
         tabs={[
           { id: 'users', label: 'Users and roles' },
-          { id: 'connectors', label: 'Connectors and budget' },
+          { id: 'connectors', label: 'Services and budget' },
           { id: 'usage', label: 'Usage and cost' },
           ...(user?.role === 'admin' ? [{ id: 'audit' as Tab, label: 'Audit log' }] : []),
         ]}

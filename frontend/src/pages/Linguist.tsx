@@ -186,7 +186,7 @@ function Queue({ id }: { id: string }) {
           </div>
           <div>
             <div className="kt-label">Source ({project?.source_lang})</div>
-            <p className="m-0 whitespace-pre-wrap text-base">{seg.text}</p>
+            <p lang={project?.source_lang} dir="auto" className="m-0 whitespace-pre-wrap text-base">{seg.text}</p>
           </div>
           <div>
             <label className="kt-label" htmlFor="lg-target">
@@ -194,7 +194,8 @@ function Queue({ id }: { id: string }) {
             </label>
             <textarea
               id="lg-target"
-              lang="hi"
+              lang={project?.dub_lang}
+              dir="auto"
               className="kt-textarea deva min-h-28 text-lg"
               value={text}
               onChange={(e) => (setText(e.target.value), setDirty(true))}
@@ -210,7 +211,7 @@ function Queue({ id }: { id: string }) {
             <label className="kt-label" htmlFor="lg-note">
               Comment or change request
             </label>
-            <textarea id="lg-note" lang="hi" className="kt-textarea" value={note} onChange={(e) => setNote(e.target.value)} />
+            <textarea id="lg-note" dir="auto" className="kt-textarea" value={note} onChange={(e) => setNote(e.target.value)} />
             <div className="mt-2 flex flex-wrap gap-2">
               <Button onClick={comment} disabled={!note.trim()}>
                 Comment

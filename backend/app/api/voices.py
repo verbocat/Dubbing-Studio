@@ -28,11 +28,31 @@ from app.models.core import now
 from app.services import tts as tsvc
 from app.services import voices as vsvc
 from app.services.common import audit, pkey
+from app.services.languages import normalize
 from app.storage.local import get_storage, sign_url
 
 router = APIRouter(tags=["voices"])
 STAFF = ("admin", "coordinator")
-SAMPLE_TEXT = {"en": "Hello, this is how my voice sounds in your project.", "hi": "नमस्ते, आपके प्रोजेक्ट में मेरी आवाज़ ऐसी सुनाई देगी।"}
+SAMPLE_TEXT = {
+    "en": "Hello, this is how my voice sounds in your project.", "hi": "नमस्ते, आपके प्रोजेक्ट में मेरी आवाज़ ऐसी सुनाई देगी।",
+    "es": "Hola, así suena mi voz en tu proyecto.", "fr": "Bonjour, voici comment ma voix sonne dans votre projet.",
+    "de": "Hallo, so klingt meine Stimme in deinem Projekt.", "it": "Ciao, ecco come suona la mia voce nel tuo progetto.",
+    "pt": "Olá, é assim que minha voz soa no seu projeto.", "ar": "مرحبًا، هكذا يبدو صوتي في مشروعك.",
+    "ur": "ہیلو، آپ کے پروجیکٹ میں میری آواز ایسی سنائی دے گی۔", "bn": "নমস্কার, আপনার প্রজেক্টে আমার কণ্ঠ এমন শোনাবে।",
+    "mr": "नमस्कार, तुमच्या प्रोजेक्टमध्ये माझा आवाज असा ऐकू येईल.", "gu": "નમસ્તે, તમારા પ્રોજેક્ટમાં મારો અવાજ આવો સંભળાશે.",
+    "pa": "ਸਤ ਸ੍ਰੀ ਅਕਾਲ, ਤੁਹਾਡੇ ਪ੍ਰੋਜੈਕਟ ਵਿੱਚ ਮੇਰੀ ਆਵਾਜ਼ ਇਸ ਤਰ੍ਹਾਂ ਸੁਣਾਈ ਦੇਵੇਗੀ।", "ta": "வணக்கம், உங்கள் திட்டத்தில் என் குரல் இப்படித்தான் ஒலிக்கும்.",
+    "te": "నమస్కారం, మీ ప్రాజెక్ట్‌లో నా గొంతు ఇలా వినిపిస్తుంది.", "kn": "ನಮಸ್ಕಾರ, ನಿಮ್ಮ ಪ್ರಾಜೆಕ್ಟ್‌ನಲ್ಲಿ ನನ್ನ ಧ್ವನಿ ಹೀಗೆ ಕೇಳಿಸುತ್ತದೆ.",
+    "ml": "നമസ്കാരം, നിങ്ങളുടെ പ്രോജക്റ്റിൽ എന്റെ ശബ്ദം ഇങ്ങനെയാണ് കേൾക്കുക.", "zh": "你好，这就是我的声音在你的项目中的效果。",
+    "ja": "こんにちは、あなたのプロジェクトでは私の声はこのように聞こえます。", "ko": "안녕하세요, 프로젝트에서 제 목소리는 이렇게 들립니다.",
+    "ru": "Здравствуйте, так звучит мой голос в вашем проекте.", "tr": "Merhaba, projenizde sesim böyle duyulacak.",
+    "id": "Halo, beginilah suara saya di proyek Anda.", "vi": "Xin chào, đây là giọng của tôi trong dự án của bạn.",
+    "th": "สวัสดี นี่คือเสียงของฉันในโปรเจกต์ของคุณ", "nl": "Hallo, zo klinkt mijn stem in jouw project.",
+    "pl": "Cześć, tak brzmi mój głos w twoim projekcie.",
+}
+
+
+def _sample(lang: str) -> str:
+    return SAMPLE_TEXT.get(normalize(lang), SAMPLE_TEXT["en"])
 
 
 def voice_out(v: Voice, db: Session, user: CurrentUser | None = None) -> dict:
@@ -75,15 +95,22 @@ def list_voices(scope: str = "mine", q: str = "", language: str = "", gender: st
     return page_out([voice_out(v, db, user) for v in rows[off:off + n]], total, page, n)
 
 
-@router.post("/voices/explore", dependencies=[Depends(rate_limit("explore", 30))])
+@router.post("/voices/explore", dependencies=[Depends(rate_limit("explore", 60))])
 def explore(body: dict, user: CurrentUser = Depends(current_user), db: Session = Depends(get_db)):
-    """Browse the provider library. Voices are cached; adding one to the account is a separate, logged step."""
-    vp = registry.get("voices")
-    flt = {k: body.get(k) for k in ("q", "gender", "age", "accent", "use_case") if body.get(k)}
-    flt["library"] = True
-    infos = run_connector(vp, "list_voices", lambda: vp.list_voices(body.get("language", ""), flt), retries=2)
-    rows = [vsvc.upsert(db, vi, in_account=not vi.needs_add_to_account) for vi in infos]
-    return {"items": [voice_out(v, db, user) for v in rows]}
+    """Browse the provider's whole public library, one page at a time (page 0 first). Only library voices come back, filtered by
+    the service itself; a voice already in the account shows as the account's entry, under its real name. Each voice appears once."""
+    flt = {k: body.get(k) for k in ("q", "gender", "age", "accent", "use_case", "descriptive", "sort") if body.get(k)}
+    page = max(0, int(body.get("page") or 0))
+    flt["page_size"] = max(10, min(int(body.get("page_size") or 50), 100))
+    rows, more = vsvc.library_page(db, body.get("language", ""), flt, page)
+    return {"items": [voice_out(v, db, user) for v in rows], "page": page, "has_more": more}
+
+
+@router.post("/voices/sync")
+def sync_account_voices(user: CurrentUser = Depends(current_user), db: Session = Depends(get_db)):
+    """Read every voice in the provider account again (free: no voice is made). Fixes names and labels shown in My voices."""
+    rows = vsvc.sync_catalog(db)
+    return {"count": len(rows)}
 
 
 @router.post("/voices/{vid}/add")
@@ -131,7 +158,7 @@ def preview(vid: str, body: dict, user: CurrentUser = Depends(current_user), db:
         lang, settings, pron, pid = a.project.dub_lang, a.project.settings or {}, a.project.pronunciations or [], a.project.id
         text = text or strip(s.translation)
         delivery = tsvc.delivery_for(s)
-    text = (text or SAMPLE_TEXT.get(lang, SAMPLE_TEXT["en"]))[:400]
+    text = (text or _sample(lang))[:400]
     if not v.in_account:  # a library voice: play the service's own free sample, never add it to the account just to listen
         if v.preview_url:
             return {"url": v.preview_url, "duration": 0, "text": "", "sample": True}
@@ -162,7 +189,7 @@ def destroy_clone(db: Session, v: Voice, user_id: str | None) -> None:
     except Exception:  # noqa: BLE001  provider may be unreachable: still remove sample and our row, and log it
         audit(db, user_id, "clone.delete_provider_failed", v.project_id, v.id)
     get_storage().delete_prefix(f"voices/{v.id}")
-    audit(db, user_id, "clone.delete", v.project_id, v.id)
+    audit(db, user_id, "clone.delete", v.project_id, v.id, name=f"Voice: {v.name}")
     db.delete(v)
 
 
@@ -182,7 +209,7 @@ def delete_voice(vid: str, replacement: str = "", user: CurrentUser = Depends(cu
         destroy_clone(db, v, user.id)
     else:
         v.in_account = False
-        audit(db, user.id, "voice.remove", target=v.id)
+        audit(db, user.id, "voice.remove", target=v.id, name=f"Voice: {v.name}")
     return {"ok": True}
 
 
@@ -285,7 +312,7 @@ def clone_speaker(sid: str, body: dict, a: Access = Depends(get_access), db: Ses
     db.query(Segment).filter(Segment.speaker_id == sp.id, Segment.voice_override_id.is_(None)).update({"audio_stale": True})
     audit(db, a.user.id, "clone.create", a.project.id, v.id, speaker=sp.id, consent=consent.id, seconds=round(len(x) / SR, 1))
     sample_line = next((s for s in db.query(Segment).filter_by(speaker_id=sp.id).order_by(Segment.start_ms) if s.translation), None)
-    text = strip(sample_line.translation) if sample_line else SAMPLE_TEXT.get(a.project.dub_lang, SAMPLE_TEXT["en"])
+    text = strip(sample_line.translation) if sample_line else _sample(a.project.dub_lang)
     out = {"voice": voice_out(v, db), "fallback": False, "lines_used": len(lines)}
     try:
         res = tsvc.synth(a.project, text[:300], v, None, 1.0)

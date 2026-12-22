@@ -8,7 +8,7 @@ separation:
 transcription:
   use: elevenlabs_scribe            # elevenlabs_scribe (default for real use) | google_stt | fake
   options:
-    elevenlabs_scribe: {model: scribe_v2}
+    elevenlabs_scribe: {model: scribe_v2, diarization_threshold: 0.16}
     google_stt: {model: chirp_2, location: global}
 translation:
   use: centroid           # centroid (planned default) | google_translate | fake

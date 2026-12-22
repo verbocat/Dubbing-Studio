@@ -3,6 +3,8 @@ from __future__ import annotations
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from app.core.brand import scrub
+
 
 class ApiError(Exception):
     def __init__(self, status: int, detail: str, code: str):
@@ -29,18 +31,18 @@ def conflict(detail: str, code: str = "conflict") -> ApiError:
 def install_handlers(app: FastAPI) -> None:
     @app.exception_handler(ApiError)
     async def _api(_: Request, exc: ApiError):
-        return JSONResponse({"detail": exc.detail, "code": exc.code}, status_code=exc.status)
+        return JSONResponse({"detail": scrub(exc.detail), "code": exc.code}, status_code=exc.status)
 
     from app.connectors.base import PermanentError, TransientError
 
     @app.exception_handler(PermanentError)
     async def _service_refused(_: Request, exc: PermanentError):
         # a connected service (voices, AI, translation...) said no: tell the user what it said instead of a blank "server error"
-        return JSONResponse({"detail": f"The connected service refused this: {str(exc)[:220] or 'no reason given'}", "code": "service_refused"}, status_code=502)
+        return JSONResponse({"detail": f"The connected service refused this: {scrub(str(exc)[:220]) or 'no reason given'}", "code": "service_refused"}, status_code=502)
 
     @app.exception_handler(TransientError)
     async def _service_busy(_: Request, exc: TransientError):
-        return JSONResponse({"detail": f"The connected service is busy or not reachable ({str(exc)[:160] or 'no reason given'}). Try again in a moment.",
+        return JSONResponse({"detail": f"The connected service is busy or not reachable ({scrub(str(exc)[:160]) or 'no reason given'}). Try again in a moment.",
                              "code": "service_unavailable"}, status_code=503)
 
     from fastapi.exceptions import RequestValidationError

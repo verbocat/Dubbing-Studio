@@ -3,9 +3,11 @@ import { useSel } from '../lib/store'
 import { Button, Field, Modal } from '../components/ui'
 import { confirm, toast } from '../state/ui'
 import { useStudio } from './store'
+import { useDubLang } from './bits'
 
 export function ConflictDialog() {
   const ctl = useStudio()
+  const dubLang = useDubLang()
   const c = useSel(ctl.store, (s) => s.conflict)
   const [merged, setMerged] = useState('')
   useEffect(() => {
@@ -32,19 +34,19 @@ export function ConflictDialog() {
       <div className="grid gap-3 sm:grid-cols-2">
         <div>
           <div className="kt-label">Their version (revision {c.theirs.revision})</div>
-          <div lang="hi" className="deva kt-card min-h-16 whitespace-pre-wrap p-2">
+          <div lang={dubLang} dir="auto" className="deva kt-card min-h-16 whitespace-pre-wrap p-2">
             {c.theirs.translation || <span className="text-faint">empty</span>}
           </div>
         </div>
         <div>
           <div className="kt-label">Your version</div>
-          <div lang="hi" className="deva kt-card min-h-16 whitespace-pre-wrap p-2">
+          <div lang={dubLang} dir="auto" className="deva kt-card min-h-16 whitespace-pre-wrap p-2">
             {mine ?? <span className="text-faint">You changed timing or settings, not the text.</span>}
           </div>
         </div>
       </div>
       <Field label="Merged text (used by Save merged text)" htmlFor="merge-text">
-        <textarea id="merge-text" lang="hi" className="kt-textarea deva" value={merged} onChange={(e) => setMerged(e.target.value)} />
+        <textarea id="merge-text" lang={dubLang} dir="auto" className="kt-textarea deva" value={merged} onChange={(e) => setMerged(e.target.value)} />
       </Field>
     </Modal>
   )
@@ -52,6 +54,7 @@ export function ConflictDialog() {
 
 export function FindReplace() {
   const ctl = useStudio()
+  const dubLang = useDubLang()
   const open = useSel(ctl.store, (s) => s.findOpen)
   const q = useSel(ctl.store, (s) => s.filters.q)
   const [rep, setRep] = useState('')
@@ -61,10 +64,10 @@ export function FindReplace() {
   const matches = q ? ctl.s.segments.filter((s) => (cs ? s.translation.includes(q) : s.translation.toLowerCase().includes(q.toLowerCase()))) : []
   const doReplace = async () => {
     if (!q || !matches.length) return
-    if (!(await confirm({ title: `Replace in ${matches.length} line${matches.length > 1 ? 's' : ''}?`, body: `"${q}" becomes "${rep}" in the target text. Voice for these lines will need regenerating. You can undo each line from its history.`, confirmLabel: 'Replace all' }))) return
+    if (!(await confirm({ title: `Replace in ${matches.length} line${matches.length > 1 ? 's' : ''}?`, body: `"${q}" becomes "${rep}" in the target text. Voice for these lines will need regenerating. One Undo puts all of them back.`, confirmLabel: 'Replace all' }))) return
     const esc = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const re = new RegExp(esc, cs ? 'g' : 'gi')
-    for (const s of matches) ctl.queuePatch(s.id, { translation: s.translation.replace(re, () => rep) }, { noHistory: true })
+    ctl.patchMany(matches.map((s) => ({ id: s.id, fields: { translation: s.translation.replace(re, () => rep) } })), 'Replace all')
     toast.success(`Replaced in ${matches.length} line${matches.length > 1 ? 's' : ''}.`)
     close()
   }
@@ -97,11 +100,11 @@ export function FindReplace() {
       }
     >
       <Field label="Find in source and target text" htmlFor="find-q">
-        <input id="find-q" autoFocus lang="hi" className="kt-input deva" value={q} onChange={(e) => ctl.set({ filters: { ...ctl.s.filters, q: e.target.value } })} />
+        <input id="find-q" autoFocus lang={dubLang} dir="auto" className="kt-input deva" value={q} onChange={(e) => ctl.set({ filters: { ...ctl.s.filters, q: e.target.value } })} />
       </Field>
       {open === 'replace' && (
         <Field label="Replace with (target text only)" htmlFor="find-r">
-          <input id="find-r" lang="hi" className="kt-input deva" value={rep} onChange={(e) => setRep(e.target.value)} />
+          <input id="find-r" lang={dubLang} dir="auto" className="kt-input deva" value={rep} onChange={(e) => setRep(e.target.value)} />
         </Field>
       )}
       <label className="flex items-center gap-2">

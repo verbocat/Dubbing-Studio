@@ -5,6 +5,7 @@ import { useSel } from '../lib/store'
 import type { Track } from '../lib/types'
 import { Button } from '../components/ui'
 import { tc } from '../lib/format'
+import { tone } from '../lib/tone'
 import { useTheme } from '../state/theme'
 import { useStudio } from './store'
 import { useEngine } from './ctx'
@@ -78,7 +79,7 @@ export default function Timeline() {
   const readColors = () => {
     const cs = getComputedStyle(document.documentElement)
     const g = (n: string) => cs.getPropertyValue(n).trim()
-    colors.current = { s1: g('--kt-s1'), s2: g('--kt-s2'), s3: g('--kt-s3'), s4: g('--kt-s4'), s5: g('--kt-s5'), text: g('--kt-text'), muted: g('--kt-muted'), accent: g('--kt-accent'), soft: g('--kt-accent-soft'), wave: g('--kt-wave'), warn: g('--kt-warn') }
+    colors.current = { s1: g('--kt-s1'), s2: g('--kt-s2'), s3: g('--kt-s3'), s4: g('--kt-s4'), s5: g('--kt-s5'), text: g('--kt-text'), muted: g('--kt-muted'), accent: g('--kt-accent'), soft: g('--kt-accent-soft'), wave: g('--kt-wave'), warn: g('--kt-warn'), success: g('--kt-success'), danger: g('--kt-danger'), playhead: g('--kt-playhead'), range: g('--kt-range'), drag: g('--kt-drag') }
   }
 
   const drawBase = useCallback(() => {
@@ -163,7 +164,7 @@ export default function Timeline() {
     if (st.inT !== null || st.outT !== null) {
       const a = tx(st.inT ?? 0)
       const b = tx(st.outT ?? t1)
-      c.fillStyle = 'rgba(135,147,255,0.12)'
+      c.fillStyle = K.range
       c.fillRect(Math.max(0, a), RULER_H, Math.max(0, Math.min(W, b) - Math.max(0, a)), H - RULER_H)
     }
     // clips
@@ -181,7 +182,7 @@ export default function Timeline() {
     }
     c.font = '12px Noto Sans Devanagari, IBM Plex Sans, sans-serif'
     c.textBaseline = 'middle'
-    const trackColor = new Map(tracks.map((t) => [t.id, t.color]))
+    const trackColor = new Map(tracks.map((t) => [t.id, tone(t.color)]))
     const dragIds = drag.current && drag.current.kind !== 'scrub' ? drag.current.ids : null
     for (const k of layout.clips) {
       const s = k.seg
@@ -189,7 +190,7 @@ export default function Timeline() {
       const x1 = tx(s.end)
       if (x1 < -2 || x0 > W + 2) continue
       const wpx = Math.max(2, x1 - x0)
-      const col = trackColor.get(s.track_id ?? '') ?? K.accent
+      const col = trackColor.get(s.track_id ?? '') ?? tone(null)
       const isSel = st.selected.has(s.id)
       const dim = dragIds?.includes(s.id)
       c.globalAlpha = dim ? 0.3 : 1
@@ -204,7 +205,7 @@ export default function Timeline() {
         c.fill()
       }
       // fit band strip
-      c.fillStyle = BAND_HEX[s.fit.band] ?? BAND_HEX.none
+      c.fillStyle = (s.fit.band === 'green' ? K.success : s.fit.band === 'amber' ? K.warn : s.fit.band === 'red' ? K.danger : K.s5) || BAND_HEX.none
       c.fillRect(x0, k.y + k.h - 3, wpx, 3)
       if (s.audio_stale) {
         c.fillStyle = K.warn
@@ -267,7 +268,7 @@ export default function Timeline() {
         if (!k) continue
         const x0 = tx(p.start)
         const x1 = tx(p.end)
-        c.fillStyle = 'rgba(135,147,255,0.55)'
+        c.fillStyle = K.drag
         c.strokeStyle = K.text
         roundRect(c, x0, k.y, Math.max(2, x1 - x0), k.h, 4)
         c.fill()
@@ -296,8 +297,8 @@ export default function Timeline() {
     // playhead
     const px = Math.round(tx(ctl.playhead.value)) + 0.5
     if (px >= -8 && px <= W + 8) {
-      c.strokeStyle = '#ff6b81'
-      c.fillStyle = '#ff6b81'
+      c.strokeStyle = K.playhead || '#e9798a'
+      c.fillStyle = K.playhead || '#e9798a'
       c.beginPath()
       c.moveTo(px, 0)
       c.lineTo(px, H)
@@ -622,7 +623,7 @@ export default function Timeline() {
             const t = r.trackId ? trackById.get(r.trackId) : undefined
             return (
               <div key={i} className="flex items-center gap-1 border-b border-s3 px-2 text-xs" style={{ height: r.h }}>
-                {r.kind === 'track' && <span className="size-2 shrink-0 rounded-full" style={{ background: r.color }} aria-hidden />}
+                {r.kind === 'track' && <span className="size-2 shrink-0 rounded-full" style={{ background: tone(r.color) }} aria-hidden />}
                 <span className="min-w-0 flex-1 truncate" title={r.label}>
                   {r.kind === 'ruler' ? '' : r.label}
                 </span>
@@ -664,7 +665,7 @@ export default function Timeline() {
   )
 }
 
-const BAND_HEX: Record<string, string> = { green: '#10b981', amber: '#f5b84a', red: '#ff6b81', none: '#2b3563' }
+const BAND_HEX: Record<string, string> = { none: '#3d3d42' }
 
 function roundRect(c: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
   const rr = Math.min(r, w / 2, h / 2)

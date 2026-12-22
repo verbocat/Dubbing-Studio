@@ -32,7 +32,10 @@ class Worker:
 
         def hb():
             while not hb_stop.wait(get_settings().lease_s / 3):
-                q.heartbeat(jid, self.id)
+                try:
+                    q.heartbeat(jid, self.id)
+                except Exception:  # noqa: BLE001  a busy database must not end the heartbeat for good: the lease would run out and the job could start twice
+                    log.warning("heartbeat for job %s delayed", jid)
 
         t = threading.Thread(target=hb, daemon=True)
         t.start()
@@ -56,6 +59,7 @@ class Worker:
                 self.stop.wait(2)
 
     def start(self) -> "Worker":
+        get_queue().recover_orphans()  # jobs a closed/restarted backend left "running" come back at once
         self.thread = threading.Thread(target=self.loop, daemon=True, name="worker")
         self.thread.start()
         return self
@@ -75,6 +79,7 @@ def main() -> None:
         signal.signal(signal.SIGTERM, lambda *_: w.stop.set())
     except Exception:  # noqa: BLE001
         pass
+    get_queue().recover_orphans()
     log.info("worker %s started", w.id)
     w.loop()
     log.info("worker stopped")

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Heart, Plus, Search, Trash2 } from 'lucide-react'
 import { api } from '../lib/api'
+import { serviceLabel } from '../lib/brand'
 import { useFetch, useDebounced } from '../lib/hooks'
 import type { Language, Page, Project, Voice } from '../lib/types'
 import { Button, Empty, Field, Modal, Skeleton, Tabs } from '../components/ui'
-import { VoiceRow, usePreviewPlayer } from '../components/VoicePicker'
+import { LIBRARY_LANGS, VoiceRow, langName, usePreviewPlayer } from '../components/VoicePicker'
 import CloneWizard from '../components/CloneWizard'
 import CastTable from '../components/CastTable'
 import { ago, usd } from '../lib/format'
@@ -15,27 +16,40 @@ type Tab = 'explore' | 'mine' | 'create' | 'cast'
 
 function Explore({ onAdded }: { onAdded: () => void }) {
   const { data: langs } = useFetch<{ items: Language[] }>('/languages')
-  const [f, setF] = useState({ q: '', language: 'hi', gender: '', age: '', accent: '' })
+  const [f, setF] = useState({ q: '', language: 'hi', gender: '', age: '', accent: '', sort: 'usage_character_count_1y' })
   const [sample, setSample] = useState('')
   const [items, setItems] = useState<Voice[] | null>(null)
+  const [page, setPage] = useState(0)
+  const [more, setMore] = useState(false)
   const [busy, setBusy] = useState(false)
   const pv = usePreviewPlayer()
-  const search = useCallback(async () => {
-    setBusy(true)
-    try {
-      const r = await api.post<{ items: Voice[] }>('/voices/explore', f)
-      setItems(r.items)
-    } catch {
-      /* toast */
-    } finally {
-      setBusy(false)
-    }
-  }, [f])
+  const search = useCallback(
+    async (pg = 0) => {
+      setBusy(true)
+      try {
+        const r = await api.post<{ items: Voice[]; has_more: boolean }>('/voices/explore', { ...f, page: pg, page_size: 50 })
+        setItems((old) => {
+          const base = pg === 0 ? [] : (old ?? [])
+          const seen = new Set(base.map((v) => v.id))
+          return [...base, ...r.items.filter((v) => !seen.has(v.id) && (seen.add(v.id), true))]
+        })
+        setPage(pg)
+        setMore(r.has_more)
+      } catch {
+        /* toast */
+      } finally {
+        setBusy(false)
+      }
+    },
+    [f],
+  )
+  // every change of a filter searches again (typing waits a moment)
+  const dq = useDebounced(f.q)
   useEffect(() => {
-    void search()
-    // first load only
+    void search(0)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [dq, f.language, f.gender, f.age, f.sort])
+  const langCodes = [...new Set([...(langs?.items ?? []).map((l) => l.code), ...LIBRARY_LANGS])]
   const add = async (v: Voice) => {
     const r = await api.post<Voice>(`/voices/${v.id}/add`).catch(() => null)
     if (r) {
@@ -47,10 +61,10 @@ function Explore({ onAdded }: { onAdded: () => void }) {
   return (
     <div>
       <form
-        className="kt-card mb-3 grid gap-3 p-3 sm:grid-cols-2 lg:grid-cols-5"
+        className="kt-card mb-3 grid gap-3 p-3 sm:grid-cols-2 lg:grid-cols-6"
         onSubmit={(e) => {
           e.preventDefault()
-          void search()
+          void search(0)
         }}
       >
         <Field label="Search" htmlFor="ex-q">
@@ -59,9 +73,9 @@ function Explore({ onAdded }: { onAdded: () => void }) {
         <Field label="Language" htmlFor="ex-l">
           <select id="ex-l" className="kt-select" value={f.language} onChange={(e) => setF({ ...f, language: e.target.value })}>
             <option value="">Any</option>
-            {(langs?.items ?? []).map((l) => (
-              <option key={l.code} value={l.code}>
-                {l.name}
+            {langCodes.map((code) => (
+              <option key={code} value={code}>
+                {langName(code)}
               </option>
             ))}
           </select>
@@ -71,6 +85,7 @@ function Explore({ onAdded }: { onAdded: () => void }) {
             <option value="">Any</option>
             <option value="female">Female</option>
             <option value="male">Male</option>
+            <option value="neutral">Neutral</option>
           </select>
         </Field>
         <Field label="Age" htmlFor="ex-a">
@@ -79,6 +94,14 @@ function Explore({ onAdded }: { onAdded: () => void }) {
             <option value="young">Young</option>
             <option value="middle_aged">Middle aged</option>
             <option value="old">Older</option>
+          </select>
+        </Field>
+        <Field label="Sort" htmlFor="ex-so">
+          <select id="ex-so" className="kt-select" value={f.sort} onChange={(e) => setF({ ...f, sort: e.target.value })}>
+            <option value="usage_character_count_1y">Most used</option>
+            <option value="trending">Trending</option>
+            <option value="cloned_by_count">Most added</option>
+            <option value="created_date">Newest</option>
           </select>
         </Field>
         <Field label="Accent" htmlFor="ex-ac">
@@ -109,6 +132,13 @@ function Explore({ onAdded }: { onAdded: () => void }) {
             )}
           </VoiceRow>
         ))}
+        {more && (
+          <li className="py-3 text-center">
+            <Button size="sm" busy={busy} onClick={() => void search(page + 1)}>
+              Show more voices
+            </Button>
+          </li>
+        )}
       </ul>
     </div>
   )
@@ -181,7 +211,7 @@ function Mine({ reloadKey }: { reloadKey: number }) {
       {data && (
         <>
           {section('Voices we created (clones)', 'Cloned from a real person with consent. Only coordinators can create or delete them.', clones)}
-          {section('Library voices', 'Added from the provider library.', lib)}
+          {section('Library voices', 'Added from the Dubbing Studio voice library.', lib)}
         </>
       )}
       {detail && <VoiceDetail v={detail} canEdit={isStaff || true} onClose={() => setDetail(null)} onSave={async (b) => (await patch(detail, b), setDetail(null))} onVariant={async () => {
@@ -224,7 +254,7 @@ function VoiceDetail({ v, onClose, onSave, onVariant, isStaff }: { v: Voice; can
       </Field>
       <dl className="m-0 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
         <dt className="text-muted">Provider</dt>
-        <dd className="m-0">{v.provider}</dd>
+        <dd className="m-0">{serviceLabel(v.provider)}</dd>
         <dt className="text-muted">Languages</dt>
         <dd className="m-0">{v.languages.join(', ') || 'any'}</dd>
         <dt className="text-muted">Source</dt>

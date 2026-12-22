@@ -15,10 +15,22 @@ export interface Page<T> {
 export interface Language {
   code: string
   name: string
-  script: string
-  cps: number
-  max_cpl: number
-  rtl: boolean
+  script?: string
+  cps?: number
+  max_cpl?: number
+  rtl?: boolean
+  spaces?: boolean
+  locale?: string
+  /** false: Dubbing Studio cannot speak it yet (subtitles only) */
+  voice?: boolean
+  /** false: Dubbing Studio cannot listen to it yet (cannot be the video's language) */
+  transcribe?: boolean
+}
+export interface SubtitleTrack {
+  code: string
+  name: string
+  kind: 'dub' | 'source' | 'extra'
+  ready: boolean
 }
 export type PipelineState = 'created' | 'processing' | 'in_review' | 'qc_blocked' | 'exported' | 'failed'
 export type Mode = 'ai_only' | 'ai_plus_linguist' | 'full_linguist'
@@ -48,6 +60,8 @@ export interface Fit {
   est_ms: number
   slot_ms: number
   measured_ms: number
+  /** the one length every bar draws: set when the text is chosen, moved at most once more when the new audio is done */
+  shown_ms?: number
   rate: number
   tempo: number
   overrun_ms: number
@@ -114,6 +128,21 @@ export interface Segment {
   confidence: number | null
   fit: Fit
   extra_translations: Record<string, string>
+  /** what a job is doing to this line right now: shown on its tag instead of the saved status */
+  activity?: '' | 'translating' | 'voicing' | 'mixing'
+}
+/** What the whole video is, as the AI read it: every voice is cast to suit it. */
+export interface ContentProfile {
+  content_type?: string
+  animated?: boolean
+  audience?: string
+  genre?: string
+  tone?: string
+  summary?: string
+  voice_direction?: string
+  preferred_use_cases?: string[]
+  avoid?: string[]
+  unknown?: boolean
 }
 export interface Speaker {
   id: string
@@ -130,9 +159,36 @@ export interface Speaker {
   voice_match?: { auto: boolean; score: number; reasons: string[]; voice: string } | null
   consent: boolean | null
   /** how sure the app is about gender and age, and what told it */
-  profile?: { confidence: number; evidence: string; source: 'ai' | 'pitch' | 'manual'; needs_confirmation: boolean } | null
+  profile?: {
+    confidence: number
+    evidence: string
+    source: 'ai' | 'pitch' | 'manual'
+    needs_confirmation: boolean
+    /** who they are in the story, from the script: "school teacher" */
+    profession?: string
+    /** the sound of the voice: "high, bright, fast" */
+    voice_style?: string
+    /** one sentence describing the ideal dub voice */
+    casting_brief?: string
+    /** their part in the story: "strict teacher, comic foil" */
+    role?: string
+    /** how the original actor sounds */
+    source_voice?: string
+    /** plain warnings from the speaker's own audio: too little speech, a voice that does not fit the gender or age,
+     *  two people joined into one speaker */
+    checks?: string[]
+  } | null
   /** the lines were written for a different gender than the one set now */
   retranslate_needed?: boolean
+  /** the voice "Pick best voices automatically" suggests, not applied until "Use this voice" */
+  voice_proposal?: {
+    voice: { id: string; name: string; provider: string; source: string; in_account: boolean }
+    score: number | null
+    reasons: string[]
+    same_as_current: boolean
+    /** the suggestion is already the voice, but this many lines still play older audio */
+    lines_need_audio?: number
+  } | null
 }
 export interface Track {
   id: string

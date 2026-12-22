@@ -36,7 +36,21 @@ def validate_tags(text: str) -> list[str]:
 
 
 def numbers(text: str) -> list[str]:
-    return NUM_RE.findall(text or "")
+    """Numbers in the text, with digits of any script read as 0-9 (Hindi १२, Arabic ١٢, ...), so a translation that
+    writes a number in its own digits still matches the original."""
+    return ["".join(str(unicodedata.digit(ch, ch)) if ch.isdigit() else ch for ch in n) for n in NUM_RE.findall(text or "")]
+
+
+def glossary_pairs(glossary: list | None) -> list[tuple[str, str]]:
+    """(source term, translation) pairs. The new-project form sends {source, target}; older data used {src, dst}."""
+    out = []
+    for g in glossary or []:
+        if isinstance(g, dict):
+            s = str(g.get("src") or g.get("source") or "").strip()
+            d = str(g.get("dst") or g.get("target") or "").strip()
+            if s and d:
+                out.append((s, d))
+    return out
 
 
 def word_diff(old: str, new: str) -> list[dict]:

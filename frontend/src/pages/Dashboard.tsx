@@ -145,6 +145,7 @@ export default function Dashboard() {
                 <th className="p-3">Languages</th>
                 <th className="p-3">Progress</th>
                 <th className="p-3">Updated</th>
+                {isStaff && <th className="p-3"><span className="sr-only">Actions</span></th>}
               </tr>
             </thead>
             <tbody>
@@ -166,6 +167,13 @@ export default function Dashboard() {
                     <ProgressBar value={p.segments ? p.approved / p.segments : 0} label="Approved lines" />
                   </td>
                   <td className="p-3 text-muted">{ago(p.updated_at)}</td>
+                  {isStaff && (
+                    <td className="w-12 p-3 text-right">
+                      <Button variant="ghost" size="sm" aria-label={`Delete ${p.name}`} title="Delete project" onClick={() => del(p)}>
+                        <Trash2 size={14} />
+                      </Button>
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>

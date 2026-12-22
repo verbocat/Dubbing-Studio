@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from datetime import timedelta
 from pathlib import Path
@@ -15,6 +17,7 @@ from app.audio import fx as fxm
 from app.auth.provider import Access, CurrentUser, current_user, get_access
 from app.connectors import registry
 from app.connectors.base import run_connector
+from app.core.brand import scrub
 from app.core.errors import ApiError, conflict, forbidden, not_found
 from app.core.text import sanitize, strip_tags, validate_tags, word_diff
 from app.core.timebase import ms_to_s, s_to_ms
@@ -22,6 +25,7 @@ from app.db.base import get_db
 from app.jobs.queue import get_queue
 from app.models import Comment, Project, Segment, SegmentAudio, SegmentRevision, Speaker, Take, Track, Voice
 from app.models.core import now
+from app.models.ops import Job, JobStep
 from app.pipeline import timing
 from app.services import delivery as dsvc
 from app.services import status as sm
@@ -37,14 +41,121 @@ EDITABLE = {"translation", "start", "end", "speaker_id", "track_id", "kind", "sp
 
 
 # ----------------------------------------------------------------------------- output shape
-def fit_info(seg: Segment, voice: Voice | None, lang: str) -> dict:
+def fit_info(seg: Segment, voice: Voice | None, lang: str, busy: bool = False) -> dict:
     f = dict(seg.fit or {})
     cps = tsvc.cps_for(voice, lang)
     est = timing.estimate_ms(seg.translation, cps) if seg.translation else 0
     measured = f.get("final_ms") or f.get("measured_ms") or 0
-    ref = measured if (measured and not seg.audio_stale) else est
-    return {"slot_ms": seg.dur_ms, "est_ms": est, "measured_ms": measured, "band": timing.band(ref, seg.dur_ms) if ref else "none",
+    ref = shown_ms(seg, est, measured, busy)
+    band = timing.band(ref, seg.dur_ms) if ref else "none"
+    ls = f.get("lip_sync") if isinstance(f.get("lip_sync"), dict) else {}
+    if ls.get("in_sync") is False and band != "none":  # fits the slot but starts/ends > 0.5 s off the original: not green
+        worst = max(abs(int(ls.get("start_gap_ms") or 0)), abs(int(ls.get("end_gap_ms") or 0)))
+        band = "red" if worst > 1000 else ("amber" if band == "green" else band)
+    return {"slot_ms": seg.dur_ms, "est_ms": est, "measured_ms": measured, "shown_ms": ref, "band": band,
+            "sync": {k: ls[k] for k in ("start_gap_ms", "end_gap_ms", "in_sync") if k in ls},
             "rate": f.get("rate", 1.0), "tempo": f.get("tempo", 1.0), "overrun_ms": f.get("overrun_ms", 0), "extend_ms": f.get("extend_ms", 0), "cps": round(cps, 1)}
+
+
+# ----------------------------------------------------------------------------- the line's fit bar
+# The bar (list meter, timeline strip) is set ONCE when the line's text is chosen ("Use this", typing, Replace): that value
+# is pinned. Regenerate, the fit step and the mix never move it while they run. When the new audio is finished (the job no
+# longer works on the line) the real length replaces the pinned value only if it truly differs: by more than
+# PIN_TOLERANCE_MS (or 3 % of the slot), or it lands in a different colour band.
+PIN_TOLERANCE_MS = 150
+PIN_FIELDS = {"translation", "speed", "voice_override_id", "speaker_id", "kind", "delivery"}
+
+
+def _text_key(t: str) -> str:
+    return hashlib.sha1((t or "").encode("utf-8")).hexdigest()[:12]
+
+
+def _close(a: int, b: int, slot: int) -> bool:
+    return abs(a - b) <= max(PIN_TOLERANCE_MS, int(slot * 0.03)) and timing.band(a, slot) == timing.band(b, slot)
+
+
+def shown_ms(seg: Segment, est: int, measured: int, busy: bool) -> int:
+    """The one length every bar draws for this line (see the note above)."""
+    f = seg.fit or {}
+    fresh = bool(measured) and not seg.audio_stale
+    pin = f.get("shown_ms")
+    if not isinstance(pin, (int, float)) or pin <= 0 or not (busy or f.get("shown_text") == _text_key(seg.translation)):
+        return measured if fresh else est
+    pin = int(pin)
+    if busy or not fresh:
+        return pin
+    return pin if _close(pin, measured, seg.dur_ms) else measured
+
+
+def pin_bar(s: Segment, ms: int) -> None:
+    s.fit = {**(s.fit or {}), "shown_ms": int(ms), "shown_text": _text_key(s.translation)}
+
+
+def unpin_bar(s: Segment) -> None:
+    f = dict(s.fit or {})
+    f.pop("shown_ms", None)
+    f.pop("shown_text", None)
+    s.fit = f
+
+
+# ----------------------------------------------------------------------------- back to the settings the audio was made with
+# A change to how the line is voiced (text, voice, speed, delivery ...) marks the audio out of date. Setting it back must
+# clear that again: the audio still matches. So the settings the fresh audio was made with are remembered at the first
+# change (fit.fresh) and every later edit compares against them.
+_AUDIO_KEYS = ("translation", "voice_override_id", "speed", "delivery", "start_ms", "end_ms", "kind", "speaker_id")
+
+
+def _audio_sig(s: Segment) -> str:
+    snap = _snap(s)
+    d = dsvc.effective(s.delivery).model_dump()  # what the voice is told; who set it (AI or person) does not change the audio
+    snap["delivery"] = {k: d.get(k) for k in ("emotion", "intensity", "pace", "volume", "tags")}
+    return hashlib.sha1(json.dumps({k: snap[k] for k in _AUDIO_KEYS}, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()[:16]
+
+
+def _fresh_state(db: Session, p: Project, s: Segment) -> dict | None:
+    """What a line with up-to-date audio looks like right now, or None when its audio is already out of date."""
+    if s.audio_stale or not s.active_audio_id:
+        return None
+    return {"sig": _audio_sig(s), "audio": s.active_audio_id, "status": s.status, "reason": s.status_reason or "",
+            "shown_ms": fit_info(s, _voice_of(db, p, s), p.dub_lang)["shown_ms"], "pin": [(s.fit or {}).get("shown_ms"), (s.fit or {}).get("shown_text")]}
+
+
+def _remember_fresh_audio(s: Segment, fresh: dict | None, ch: set[str]) -> None:
+    if fresh and ch & set(_AUDIO_KEYS):
+        s.fit = {**(s.fit or {}), "fresh": fresh}
+
+
+def _back_to_fresh_audio(s: Segment) -> bool:
+    f = dict(s.fit or {})
+    fresh = f.get("fresh")
+    if not s.audio_stale or not isinstance(fresh, dict) or fresh.get("audio") != s.active_audio_id or fresh.get("sig") != _audio_sig(s):
+        return False
+    s.audio_stale = False
+    if s.status == "in_review" and fresh.get("status") in ("audio_rendered", "approved"):
+        s.status, s.status_reason = fresh["status"], fresh.get("reason", "")
+        if s.status == "approved":
+            s.approved_revision = s.revision  # the same words, voice and delivery that were approved
+    pin, key = (fresh.get("pin") or [None, None])[:2]
+    f.pop("fresh", None)
+    if pin is None:
+        f.pop("shown_ms", None)
+        f.pop("shown_text", None)
+    else:
+        f["shown_ms"], f["shown_text"] = pin, key
+    s.fit = f
+    return True
+
+
+def _voice_of(db: Session, p: Project, s: Segment) -> Voice | None:
+    vid = s.voice_override_id
+    if not vid and s.speaker_id:
+        sp = db.get(Speaker, s.speaker_id)
+        vid = sp.voice_id if sp else None
+    return db.get(Voice, vid) if vid else None
+
+
+def current_shown(db: Session, p: Project, s: Segment) -> int:
+    return fit_info(s, _voice_of(db, p, s), p.dub_lang)["shown_ms"]
 
 
 def _ai_only(seg: Segment) -> bool:
@@ -58,20 +169,63 @@ def _ai_only(seg: Segment) -> bool:
     return cache[seg.project_id]
 
 
+# what is happening to a line right now, shown on its tag instead of its last saved status
+STEP_ORDER = ["upload", "extract", "separate", "transcribe", "speakers", "segment", "translate", "fit_text", "review", "voice",
+              "fit_audio", "mix", "qc_export", "download"]
+VOICED_KINDS = ("dialogue", "background_voice", "effort_non_speech")
+
+
+def _activity(seg: Segment) -> str:
+    """'translating', 'voicing' (making new audio) or 'mixing' while a queued or running job works on this line, else ''."""
+    db = object_session(seg)
+    if db is None:
+        return ""
+    cache = db.info.setdefault("line_activity", {})
+    if seg.project_id not in cache:
+        jobs = db.query(Job).filter(Job.project_id == seg.project_id, Job.status.in_(["queued", "running"])).all()
+        lines: dict[str, str] = {}
+        pipeline_step = ""
+        for j in jobs:
+            pl = j.payload or {}
+            step = j.current_step or ""
+            if j.kind == "regen":
+                ids = pl.get("segment_ids") or []
+                if ids and db.query(JobStep.id).filter_by(job_id=j.id, step="mix", status="done").first():
+                    continue  # the new audio is in the final mix; refreshing the export files does not hold up the line
+                voicing = "voice" in (pl.get("only_steps") or []) and step in ("", "voice")
+                for i in ids:
+                    if voicing or lines.get(i) != "voicing":
+                        lines[i] = "voicing" if voicing else "mixing"
+            elif j.kind == "pipeline":
+                pipeline_step = step or pl.get("from_step") or "upload"
+        cache[seg.project_id] = (lines, pipeline_step)
+    lines, pstep = cache[seg.project_id]
+    if seg.id in lines:
+        return lines[seg.id]
+    if pstep in STEP_ORDER:
+        k = STEP_ORDER.index(pstep)
+        if k <= STEP_ORDER.index("translate") and not (seg.translation or "").strip() and seg.kind != "effort_non_speech":
+            return "translating"
+        if pstep == "voice" and (seg.translation or "").strip() and seg.kind in VOICED_KINDS and (seg.audio_stale or not seg.active_audio_id):
+            return "voicing"
+    return ""
+
+
 def seg_out(seg: Segment, spk: dict[str, Speaker] | None = None, voices: dict[str, Voice] | None = None, lang: str = "hi") -> dict:
     sp = (spk or {}).get(seg.speaker_id)
     v = (voices or {}).get(seg.voice_override_id or (sp.voice_id if sp else None))
+    act = _activity(seg)
     return {
         "id": seg.id, "speaker": sp.name if sp else "", "start": ms_to_s(seg.start_ms), "end": ms_to_s(seg.end_ms), "text": seg.text,
         "translation": seg.translation,
         "speaker_id": seg.speaker_id, "track_id": seg.track_id, "idx": seg.idx, "kind": seg.kind, "status": seg.status,
-        "status_reason": seg.status_reason, "revision": seg.revision, "delivery": seg.delivery or {}, "voice_override_id": seg.voice_override_id,
+        "status_reason": scrub(seg.status_reason), "revision": seg.revision, "delivery": seg.delivery or {}, "voice_override_id": seg.voice_override_id,
         "speed": seg.speed, "gain_db": seg.gain_db, "fx": fxm.clean(seg.fx), "fade_in_ms": seg.fade_in_ms or 0, "fade_out_ms": seg.fade_out_ms or 0, "overlap_group_id": seg.overlap_group_id, "suspect_overlap": seg.suspect_overlap,
         "cut_off_ms": seg.cut_off_ms, "audio_stale": seg.audio_stale, "active_audio_id": seg.active_audio_id, "has_audio": bool(seg.active_audio_id),
         "approved_revision": seg.approved_revision, "changed_since_approval": bool(seg.approved_revision and seg.approved_revision != seg.revision) and not _ai_only(seg),
         "locked": seg.locked, "lock_user_id": seg.lock_user_id if seg.lock_expires and seg.lock_expires > now() else None,
-        "assigned_to": seg.assigned_to, "confidence": seg.confidence, "fit": fit_info(seg, v, lang),
-        "extra_translations": seg.extra_translations or {},
+        "assigned_to": seg.assigned_to, "confidence": seg.confidence, "fit": fit_info(seg, v, lang, act in ("voicing", "mixing")),
+        "extra_translations": seg.extra_translations or {}, "activity": act,
     }
 
 
@@ -121,6 +275,7 @@ def apply_edit(db: Session, a: Access, s: Segment, body: dict, reason: str = "")
     if "revision" in body and body["revision"] != s.revision and not body.get("force"):
         raise ApiError(409, "Someone changed this line since you opened it. Reload it, or overwrite with their version.", "revision_conflict")
     before = _snap(s)
+    fresh_before = _fresh_state(db, p, s)
     ch: set[str] = set()
     if "translation" in body:
         t = sanitize(str(body["translation"]))[:2000]
@@ -132,6 +287,9 @@ def apply_edit(db: Session, a: Access, s: Segment, body: dict, reason: str = "")
             ch.add("translation")
             if s.kind == "effort_non_speech" and not t.strip():
                 s.active_audio_id, s.audio_stale = None, False  # no text: this sound keeps the ORIGINAL audio (made on Regenerate)
+                s.status_reason = "non-speech: keep original"  # someone chose this: never auto-dubbed again
+            elif s.kind == "effort_non_speech":
+                s.status_reason = "non-speech: dub"
     if "text" in body:
         if not a.can_edit_all:
             raise forbidden("Only a coordinator can change the source text.")
@@ -209,19 +367,28 @@ def apply_edit(db: Session, a: Access, s: Segment, body: dict, reason: str = "")
             ch.add("delivery")
     if not ch:
         return ch
+    _remember_fresh_audio(s, fresh_before, ch)
     after = _snap(s)
     db.add(SegmentRevision(segment_id=s.id, revision=s.revision + 1, user_id=a.user.id,
                            before={k: v for k, v in before.items() if before[k] != after[k]},
                            after={k: v for k, v in after.items() if before[k] != after[k]}, reason=(reason or body.get("reason", ""))[:250]))
     s.revision += 1
     sm.on_edit(s, ch, a.role)
+    if _back_to_fresh_audio(s):
+        pass  # every setting is back to what the current audio was made with: nothing is out of date, the bar is the real one
+    elif ch & (PIN_FIELDS - {"delivery"}):
+        pin_bar(s, fit_info(s, _voice_of(db, p, s), p.dub_lang)["est_ms"])  # the bar shows the new text's length, once
+    elif "delivery" in ch and fresh_before:
+        # how a line is acted (emotion, pace, volume) says nothing reliable about its new length: the bar keeps showing
+        # the audio there is until Regenerate measures the new one (it used to jump to a text estimate, 12.1 s for 3.5 s)
+        pin_bar(s, fresh_before["shown_ms"])
     if s.status in ("changes_requested", "needs_review") and ch & {"translation", "start_ms", "speed"}:
         s.status, s.status_reason = "in_review", ""
     if s.status == "draft" and s.translation:
         s.status = "translated"
     if p.mode == "ai_only" and s.translation.strip() and s.status in ("in_review", "changes_requested", "needs_review", "translated"):
         s.status, s.status_reason, s.approved_revision = "approved", "", s.revision  # AI only: there is no review step
-    s.fit = {**(s.fit or {}), "shortens": 0}
+    s.fit = {**(s.fit or {}), "shortens": 0, **({"person_text": True} if "translation" in ch else {})}  # a person's words are never made longer by the AI
     return ch
 
 
@@ -540,12 +707,14 @@ def _regen(db: Session, a: Access, ids: list[str]) -> str:
     for sid in ids:
         s = db.get(Segment, sid)
         if s:
+            pin_bar(s, current_shown(db, a.project, s))  # keep what the bar shows now; it may change once, when the audio is done
             s.audio_stale = True
             s.fit = {**(s.fit or {}), "force_tts": True}
     steps = ["voice", "fit_audio", "mix"]
     if a.project.mode == "ai_only" and a.project.state in ("exported", "qc_blocked"):
         steps += ["qc_export", "download"]  # AI only has no sign-off: the finished files follow the edit by themselves
     j = get_queue().enqueue(db, a.project.id, {"segment_ids": ids, "only_steps": steps, "draft": True}, a.user.id, kind="regen")
+    db.info.pop("line_activity", None)  # the lines' tags must show the new job
     return j.id
 
 
@@ -605,6 +774,7 @@ async def upload_audio(sid: str, file: UploadFile = File(...), a: Access = Depen
     db.add(Take(segment_id=s.id, audio_id=aid, label="uploaded recording"))
     s.active_audio_id, s.audio_stale = aid, False
     s.fit = {**(s.fit or {}), "measured_ms": d, "final_ms": d, "rate": 1.0, "tempo": 1.0, "overrun_ms": max(0, d - s.dur_ms)}
+    unpin_bar(s)
     db.add(SegmentRevision(segment_id=s.id, revision=s.revision + 1, user_id=a.user.id, before={}, after={"audio": "uploaded"}, reason="own audio uploaded"))
     s.revision += 1
     if s.status in ("audio_rendered", "approved"):
@@ -623,15 +793,18 @@ def takes(sid: str, a: Access = Depends(get_access), db: Session = Depends(get_d
 
 
 @router.post("/projects/{project_id}/segments/{sid}/takes/{audio_id}/activate")
-def activate_take(sid: str, audio_id: str, a: Access = Depends(get_access), db: Session = Depends(get_db)):
+def activate_take(sid: str, audio_id: str, body: dict | None = None, a: Access = Depends(get_access), db: Session = Depends(get_db)):
+    """Use an earlier or later take of this line. Free: no voice is generated. With {"stale": true} the take is put back
+    but the line stays marked out of date (used by Undo when that take did not match the line's text either)."""
     s = load_seg(db, a, sid)
     can_write(a, s)
     au = db.get(SegmentAudio, audio_id)
     if not au or au.segment_id != s.id:
         raise not_found("take")
     s.active_audio_id = au.id
-    s.audio_stale = False
+    s.audio_stale = bool((body or {}).get("stale"))
     s.fit = {**(s.fit or {}), "measured_ms": au.duration_ms, "final_ms": au.duration_ms, "overrun_ms": max(0, au.duration_ms - s.dur_ms)}
+    unpin_bar(s)  # a take the user picked: the bar shows its real length right away
     s.revision += 1
     db.add(SegmentRevision(segment_id=s.id, revision=s.revision, user_id=a.user.id, before={}, after={"take": au.id}, reason="take switched"))
     spk, voices = ctx(db, a.project)
@@ -716,10 +889,26 @@ def _norm(t: str) -> str:
     return " ".join(strip_tags(t).replace("।", " ").replace(".", " ").replace(",", " ").replace("!", " ").replace("?", " ").split()).lower()
 
 
+def ai_window(mode: str, slot_ms: int, cur_ms: int) -> tuple[int, int]:
+    """How long (ms) an AI Help option should be. Shorten and lengthen aim to fill 90-100 % of the slot; when the line already
+    sits on that side of the slot they simply go clearly shorter or longer. Rephrase keeps about the same length."""
+    if mode == "lengthen":
+        if cur_ms < slot_ms * 0.9:
+            return int(slot_ms * 0.9), slot_ms
+        return int(cur_ms * 1.08), int(cur_ms * 1.25)
+    if mode == "shorten":
+        if cur_ms > slot_ms:
+            return int(slot_ms * 0.9), slot_ms
+        return int(cur_ms * 0.7), int(cur_ms * 0.92)
+    return int(cur_ms * 0.85), int(min(cur_ms * 1.15, max(slot_ms, cur_ms)))
+
+
 @router.post("/projects/{project_id}/segments/{sid}/script/suggest", dependencies=[Depends(rate_limit("ai_help", 30))])
 def ai_suggest(sid: str, body: dict, a: Access = Depends(get_access), db: Session = Depends(get_db)):
     """Shorten / lengthen / rephrase options. Never applied automatically. Options that repeat the line, repeat each other or go the
-    wrong way (a longer 'shorten') are dropped and the AI is asked once more; if nothing useful remains the reply says why."""
+    wrong way (a longer 'shorten') are dropped. The AI is given an exact length window (characters and words) that fills the slot;
+    when none of its options lands in that window it is told how far off each one was and asked again (at most 3 calls).
+    Options that fit come first; if nothing useful remains the reply says why."""
     s = load_seg(db, a, sid)
     can_write(a, s)
     mode = body.get("mode", "shorten")
@@ -731,16 +920,28 @@ def ai_suggest(sid: str, body: dict, a: Access = Depends(get_access), db: Sessio
     sp = spk.get(s.speaker_id)
     v = voices.get(s.voice_override_id or (sp.voice_id if sp else None))
     cps = tsvc.cps_for(v, a.project.dub_lang)
-    budget = timing.budget_chars(s.dur_ms, cps)
     cur_ms = timing.estimate_ms(s.translation, cps)
+    lo_ms, hi_ms = ai_window(mode, s.dur_ms, cur_ms)
+    lo_c, hi_c = max(1, round(lo_ms / 1000 * cps)), max(1, round(hi_ms / 1000 * cps))
+    plain = strip_tags(s.translation)
+    cur_c = len(plain)
+    per_word = max(1.0, cur_c / max(1, len(plain.split())))  # characters per word in this language, from the line itself
+    words = lambda c: max(1, round(c / per_word))  # noqa: E731
     ordered = db.query(Segment).filter(Segment.project_id == s.project_id, Segment.kind == "dialogue").order_by(Segment.start_ms).all()
     k = next((i for i, x in enumerate(ordered) if x.id == s.id), 0)
     around = [f"{(spk[x.speaker_id].name if x.speaker_id in spk else '?')}: {x.translation}" for x in ordered[max(0, k - 2):k + 3] if x.id != s.id and x.translation]
     who = ", ".join(x for x in [(sp.name if sp else ""), (sp.gender if sp else ""), (sp.age if sp else ""), (sp.notes if sp else "")] if x)
     emo = (s.delivery or {}).get("emotion") if isinstance(s.delivery, dict) else ""
     scene = f"{who}{'; says it ' + emo if emo and emo != 'neutral' else ''}"
-    hint = (f"The voice has {s.dur_ms / 1000:.1f} seconds for this line (about {budget} characters at {cps:.0f} characters a second); "
-            f"it now needs about {cur_ms / 1000:.1f} seconds.")
+    mid_c = (lo_c + hi_c) // 2
+    diff = mid_c - cur_c
+    change = (f"about {diff} characters (about {words(abs(diff))} words) MORE than now" if diff > 0
+              else f"about {-diff} characters (about {words(abs(diff))} words) FEWER than now" if diff < 0 else "about as long as now")
+    hint = (f"The voice has {s.dur_ms / 1000:.1f} seconds for this line and speaks about {cps:.0f} characters a second; the line now has "
+            f"{cur_c} characters and needs about {cur_ms / 1000:.1f} seconds. EVERY option must have between {lo_c} and {hi_c} characters, "
+            f"counting spaces (about {words(lo_c)} to {words(hi_c)} words), so it lasts {lo_ms / 1000:.1f} to {hi_ms / 1000:.1f} seconds: "
+            f"that is {change}. Count the characters before you answer.")
+    target = {"shorten": hi_c, "lengthen": mid_c}.get(mode, hi_c)
     llm = registry.get("llm")
 
     def good(o: str) -> bool:
@@ -754,24 +955,42 @@ def ai_suggest(sid: str, body: dict, a: Access = Depends(get_access), db: Sessio
             return False
         return True
 
+    def fits(o: str) -> bool:
+        return lo_ms <= timing.estimate_ms(o, cps) <= hi_ms
+
     kept: list[str] = []
-    for attempt in range(2):
-        extra = "" if attempt == 0 else " Your last answer only repeated the line or went the wrong way. Be bolder and give clearly different wording."
-        got = run_connector(llm, "shorten", lambda: llm.shorten(s.translation, budget, a.project.dub_lang, mode, scene, around,
+    extra = ""
+    for _attempt in range(3):
+        got = run_connector(llm, "shorten", lambda: llm.shorten(s.translation, target, a.project.dub_lang, mode, scene, around,
                                                                 a.project.glossary, 3, hint + extra), units=1, project_id=a.project.id)
+        got = [o for o in (got or []) if isinstance(o, str)]
         for o in got:
             if good(o) and all(_norm(o) != _norm(x) for x in kept):
                 kept.append(o)
-        if kept:
+        if any(fits(o) for o in kept):
             break
-    kept.sort(key=lambda o: abs(timing.estimate_ms(o, cps) - (s.dur_ms if mode != "rephrase" else cur_ms)))
-    out = [{"text": o, "est_ms": timing.estimate_ms(o, cps), "band": timing.band(timing.estimate_ms(o, cps), s.dur_ms)} for o in kept[:3]]
-    msg = ""
+        off = ", ".join(f"{len(strip_tags(o))} characters" for o in got[:3]) or "nothing usable"
+        extra = (f" Your last options had {off}; that is wrong. They MUST have between {lo_c} and {hi_c} characters. "
+                 + ("Only repeating the line or going the wrong way is not allowed. " if not kept else "")
+                 + "Give clearly different wording of the right length.")
+    mid_ms = (lo_ms + hi_ms) / 2
+    kept.sort(key=lambda o: (not fits(o), abs(timing.estimate_ms(o, cps) - mid_ms)))
+
+    def one(o: str) -> dict:
+        est = timing.estimate_ms(o, cps)
+        return {"text": o, "est_ms": est, "band": timing.band(est, s.dur_ms), "fits": fits(o),
+                "pct": round(est / s.dur_ms * 100) if s.dur_ms else 0}
+
+    out = [one(o) for o in kept[:3]]
+    msg = note = ""
     if not out:
-        words = len(strip_tags(s.translation).split())
-        msg = ("This line is already very short, so there is little to cut. Try Rephrase." if mode == "shorten" and words <= 3
+        words_now = len(plain.split())
+        msg = ("This line is already very short, so there is little to cut. Try Rephrase." if mode == "shorten" and words_now <= 3
                else "The AI could not find clearly better wording for this line. Try another button, or edit the line by hand.")
-    return {"options": out, "slot_ms": s.dur_ms, "now_ms": cur_ms, "message": msg}
+    elif not any(o["fits"] for o in out):
+        note = (f"None of these quite reaches the target of {lo_ms / 1000:.1f} to {hi_ms / 1000:.1f} s; they are the closest the AI found. "
+                "Press the button again for new options, or adjust the line by hand.")
+    return {"options": out, "slot_ms": s.dur_ms, "now_ms": cur_ms, "target_ms": [lo_ms, hi_ms], "message": msg, "note": note}
 
 
 @router.post("/projects/{project_id}/segments/{sid}/delivery/suggest", dependencies=[Depends(rate_limit("ai_help", 30))])

@@ -11,6 +11,7 @@ import type { Take } from '../lib/types'
 import { Engine } from './engine'
 import { StudioController, StudioCtx, filterSegments, needsAttention, segmentAt } from './store'
 import { EngineCtx } from './ctx'
+import JobBar from './JobBar'
 import Topbar from './Topbar'
 import SegmentList from './SegmentList'
 import Player from './Player'
@@ -54,8 +55,15 @@ export default function Studio() {
       ctl.set((s) => ({ jobsRunning: Math.max(0, s.jobsRunning - 1) }))
       ctl.refreshSegments()
       window.dispatchEvent(new Event('studio-media-changed'))
-    } else if (e.type === 'step' && e.data.status === 'done') ctl.refreshSegments()
-    else if (e.type === 'error') {
+      ctl.set({ jobStep: '' })
+    } else if (e.type === 'step') {
+      if (e.data.status === 'running') ctl.set({ jobStep: String(e.data.step ?? '') })
+      if (e.data.status === 'done') {
+        ctl.refreshSegments()
+        // the line's new audio is in the final mix now: let the player pick up the new mix without waiting for the export files
+        if (e.data.step === 'mix') window.dispatchEvent(new Event('studio-media-changed'))
+      }
+    } else if (e.type === 'error') {
       shownError.current = String(e.data.message ?? '')
       toast.error(String(e.data.message ?? 'A background job failed.'))
       ctl.refreshSegments()
@@ -72,7 +80,7 @@ export default function Studio() {
       try {
         const r = await api.get<{ items: { status: string; error: string }[] }>(`/projects/${ctl.pid}/jobs`, { signal: ac.signal, quiet: true })
         if (r.items.some((j) => j.status === 'queued' || j.status === 'running')) return
-        ctl.set({ jobsRunning: 0 })
+        ctl.set({ jobsRunning: 0, jobStep: '' })
         ctl.refreshSegments()
         window.dispatchEvent(new Event('studio-media-changed'))
         const last = r.items[0]
@@ -347,6 +355,7 @@ export default function Studio() {
       <EngineCtx.Provider value={engine}>
         <div className="flex h-full flex-col overflow-hidden bg-s0">
           <Topbar onBack={() => nav(`/`)} />
+          <JobBar />
           {narrow && (
             <div className="border-b border-s4 bg-s1 px-2">
               <Tabs

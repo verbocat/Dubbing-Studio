@@ -97,7 +97,7 @@ export default function DeliveryTab() {
             ))}
           </div>
           <label className="kt-label" htmlFor="raw-tag">
-            Raw provider tag
+            Raw voice tag
           </label>
           <div className="flex gap-2">
             <input id="raw-tag" className="kt-input mono" placeholder="[laughs]" value={raw} onChange={(e) => setRaw(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), addRaw())} />
@@ -116,7 +116,7 @@ export default function DeliveryTab() {
           )}
         </div>
         <Field label="Notes for the voice" htmlFor="dnotes">
-          <textarea id="dnotes" lang="hi" className="kt-textarea mt-2" value={d.notes ?? ''} onChange={(e) => set({ notes: e.target.value })} />
+          <textarea id="dnotes" dir="auto" className="kt-textarea mt-2" value={d.notes ?? ''} onChange={(e) => set({ notes: e.target.value })} />
         </Field>
       </Section>
 

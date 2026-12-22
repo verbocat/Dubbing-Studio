@@ -16,6 +16,7 @@ import numpy as np
 from app.audio import ff
 from app.connectors.base import (
     BackTranslation,
+    ContentProfile,
     CueIn,
     Delivery,
     LLMConnector,
@@ -37,12 +38,26 @@ from app.connectors.base import (
 )
 from app.core.text import strip_tags
 from app.core.timebase import SR
+from app.services.languages import get_language, normalize, script_ranges
 
 EN = ("welcome to the show we have a lot to talk about today and I think you will enjoy every minute of it "
       "so please sit back relax and listen closely because this story starts with a small town and a big idea").split()
 HI = ("नमस्ते आप सभी का स्वागत है आज हमारे पास बात करने के लिए बहुत कुछ है और मुझे लगता है कि आपको यह पसंद आएगा "
       "तो आराम से बैठिए और ध्यान से सुनिए क्योंकि यह कहानी एक छोटे शहर और एक बड़े विचार से शुरू होती है").split()
 BANKS = {"en": EN, "hi": HI}
+
+
+def _bank(dst: str) -> list[str]:
+    """Test words for any language: real sample words for English and Hindi, made-up words in the language's own
+    script for the rest (so the script check and subtitles behave as they would with real text)."""
+    code = normalize(dst)
+    if code in BANKS:
+        return BANKS[code]
+    rr = script_ranges(code)
+    if not rr or get_language(code).script == "Latin":
+        return EN
+    lo, hi = rr[0]
+    return ["".join(chr(lo + (_h(w + str(i)) % (hi - lo + 1))) for i in range(max(2, len(w) // 2))) for w in EN]
 
 
 def _h(s: str) -> int:
@@ -116,7 +131,7 @@ class FakeTranscription(_Fake, TranscriptionConnector):
                     start = None
         if start is not None:
             regions.append((start * 10, len(active) * 10))
-        bank = BANKS.get(language, EN)
+        bank = _bank(language)
         words: list[Word] = []
         k = 0
         for ri, (a, b) in enumerate(regions):
@@ -138,7 +153,7 @@ class FakeTranslation(_Fake, TranslationConnector):
 
     def translate(self, cues, src, dst, glossary) -> list[str]:
         self._faults()
-        bank = BANKS.get(dst, EN)
+        bank = _bank(dst)
         out = []
         for c in cues:
             ws = c.text.split()
@@ -162,13 +177,13 @@ class FakeTranslation(_Fake, TranslationConnector):
 class FakeLLM(_Fake, LLMConnector):
     name = "fake"
 
-    def shorten(self, text, target_chars, language, mode="shorten", tone="", context=None, glossary=None, n=1, hint=""):
+    def shorten(self, text, target_chars, language, mode="shorten", tone="", context=None, glossary=None, n=1, hint="", source=""):
         self._faults()
         text = strip_tags(text)
         outs = []
         for i in range(n):
             if mode == "lengthen":
-                outs.append((text + " " + " ".join(BANKS.get(language, EN)[:3 + i]))[: max(target_chars, len(text))])
+                outs.append((text + " " + " ".join(_bank(language)[:3 + i]))[: max(target_chars, len(text))])
                 continue
             tgt = int(target_chars * (0.92 - 0.05 * i))
             if len(text) <= tgt:
@@ -193,8 +208,17 @@ class FakeLLM(_Fake, LLMConnector):
         return BackTranslation(back_text=source if not bad else "", fidelity=0.35 if bad else 0.95,
                                issues=["meaning lost"] if bad else [])
 
-    def speaker_profile(self, audio_path, sample_text, context="", clips=None) -> SpeakerProfile:
-        return SpeakerProfile(gender="female" if _h(sample_text) % 2 else "male", age="adult", tone="warm", confidence=0.9, source="ai")
+    def content_profile(self, script, clips=None) -> ContentProfile:
+        self._faults()
+        return ContentProfile(tone="neutral", summary="test video", confidence=0.5, source="ai")  # no opinion: casting tests stay stable
+
+    def speaker_profile(self, audio_path, sample_text, context="", clips=None, production=None) -> SpeakerProfile:
+        return SpeakerProfile(gender="female" if _h(sample_text) % 2 else "male", age="adult", tone="warm", confidence=0.9, source="ai",
+                              profession="", voice_style="clear", casting_brief="a warm adult voice")
+
+    def rank_voices(self, speaker, candidates, language) -> list[dict]:
+        self._faults()
+        return [{"id": c["id"], "reason": "fake helper keeps the local order"} for c in candidates[:3]]
 
     def transcribe_overlap(self, audio_path, speakers):
         return {s: f"(line {i + 1})" for i, s in enumerate(speakers)}
@@ -257,14 +281,15 @@ class FakeVoices(_Fake, VoiceProvider):
     def list_voices(self, language="", filters=None) -> list[VoiceInfo]:
         self._faults()
         out = []
+        langs = ["en", "hi"] + ([normalize(language)] if language and normalize(language) not in ("en", "hi") else [])  # test voices speak any language
         for vid, name, g, tags in FAKE_VOICES:
             age, style = FAKE_VOICE_LOOK.get(vid, ("adult", ""))
-            out.append(VoiceInfo(provider="fake", provider_voice_id=vid, name=name, languages=["en", "hi"], gender=g,
+            out.append(VoiceInfo(provider="fake", provider_voice_id=vid, name=name, languages=langs, gender=g,
                                  age=age, style=style, accent="neutral", licence="test voice",
                                  caps=VoiceCaps(supports_tags=tags, supports_rate=True)))
-        return [v for v in out if not language or language in v.languages]
+        return [v for v in out if not language or normalize(language) in v.languages]
 
-    def add_to_account(self, provider_voice_id: str) -> str:
+    def add_to_account(self, provider_voice_id: str, name: str = "") -> str:
         return provider_voice_id
 
     def create_clone(self, name, sample_paths, language, consent_ref) -> str:

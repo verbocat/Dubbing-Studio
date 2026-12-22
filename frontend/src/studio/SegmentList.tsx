@@ -3,11 +3,14 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { AlertTriangle, Lock, MessageSquareWarning, RefreshCw, Search, Split } from 'lucide-react'
 import { useSel } from '../lib/store'
 import type { Segment } from '../lib/types'
-import { FitMeter, SegStatusBadge } from '../components/ui'
+import { FitMeter } from '../components/ui'
 import { tc } from '../lib/format'
+import { tone } from '../lib/tone'
 import { NO_FILTERS, filterSegments, useStudio } from './store'
 import { useEngine } from './ctx'
 import { MergeBar, MergeButton } from './merge'
+import { LineStatusBadge, barMs } from './lineStatus'
+import { useAiOnly, useDubLang } from './bits'
 
 const ROW_H = 112
 
@@ -18,9 +21,11 @@ interface RowProps {
   active: boolean
   onPick: (e: React.MouseEvent, s: Segment) => void
   top: number
+  aiOnly: boolean
 }
 
-const Row = memo(function Row({ seg, color, selected, active, onPick, top }: RowProps) {
+const Row = memo(function Row({ seg, color, selected, active, onPick, top, aiOnly }: RowProps) {
+  const dubLang = useDubLang()
   const warn = seg.suspect_overlap || seg.fit.band === 'red'
   return (
     <div
@@ -41,24 +46,24 @@ const Row = memo(function Row({ seg, color, selected, active, onPick, top }: Row
         </span>
         <span className="ml-auto flex min-w-0 shrink items-center justify-end gap-1.5 overflow-hidden">
           {seg.locked && <Lock size={12} className="text-faint" aria-label="Locked" />}
-          {seg.audio_stale && <RefreshCw size={12} className="text-warn" aria-label="Audio is out of date" />}
+          {seg.audio_stale && !seg.activity && <RefreshCw size={12} className="text-warn" aria-label="Audio is out of date" />}
           {seg.changed_since_approval && <span className="kt-badge warn">changed</span>}
           {seg.suspect_overlap && <Split size={12} className="text-warn" aria-label="Possible overlapping speech" />}
           {seg.status === 'changes_requested' && <MessageSquareWarning size={12} className="text-danger" aria-label="Changes requested" />}
           {warn && <AlertTriangle size={12} className="text-danger" aria-label="Warning" />}
-          <SegStatusBadge status={seg.status} />
+          <LineStatusBadge seg={seg} aiOnly={aiOnly} />
         </span>
       </div>
       <div className="grid grid-cols-2 gap-3">
         <p className="m-0 line-clamp-2 text-[13px] text-muted">{seg.text || <i className="text-faint">no source text</i>}</p>
-        <p lang="hi" className="deva m-0 line-clamp-2 text-[13px]">
+        <p lang={dubLang} dir="auto" className="deva m-0 line-clamp-2 text-[13px]">
           {seg.translation || <i className="text-faint">not translated yet</i>}
         </p>
       </div>
       <div className="mt-1.5 flex items-center gap-2">
-        <FitMeter band={seg.fit.band} est={seg.fit.est_ms} slot={seg.fit.slot_ms} measured={seg.audio_stale ? 0 : seg.fit.measured_ms} />
+        <FitMeter band={seg.fit.band} est={barMs(seg)} slot={seg.fit.slot_ms} />
         <span className="mono w-24 shrink-0 text-right text-[11px] text-faint">
-          {((seg.fit.measured_ms && !seg.audio_stale ? seg.fit.measured_ms : seg.fit.est_ms) / 1000).toFixed(1)} / {(seg.fit.slot_ms / 1000).toFixed(1)} s
+          {(barMs(seg) / 1000).toFixed(1)} / {(seg.fit.slot_ms / 1000).toFixed(1)} s
         </span>
       </div>
     </div>
@@ -75,8 +80,9 @@ export default function SegmentList() {
   const activeId = useSel(ctl.store, (s) => s.activeId)
   const speakers = useSel(ctl.store, (s) => s.speakers)
   const follow = useSel(ctl.store, (s) => s.follow)
+  const aiOnly = useAiOnly()
   const visible = useMemo(() => filterSegments(segments, filters), [segments, filters])
-  const colors = useMemo(() => new Map(speakers.map((s) => [s.id, s.color || '#5b6cff'])), [speakers])
+  const colors = useMemo(() => new Map(speakers.map((s) => [s.id, tone(s.color)])), [speakers])
   const parent = useRef<HTMLDivElement>(null)
   const virt = useVirtualizer({ count: visible.length, getScrollElement: () => parent.current, estimateSize: () => ROW_H, overscan: 6 })
 
@@ -114,7 +120,7 @@ export default function SegmentList() {
       <div className="space-y-2 border-b border-s4 p-2">
         <div className="relative">
           <Search size={14} className="absolute left-2.5 top-2 text-faint" aria-hidden />
-          <input className="kt-input !min-h-[30px] pl-8" lang="hi" placeholder="Search lines" aria-label="Search lines" value={filters.q} onChange={(e) => setF({ q: e.target.value })} />
+          <input className="kt-input !min-h-[30px] pl-8" dir="auto" placeholder="Search lines" aria-label="Search lines" value={filters.q} onChange={(e) => setF({ q: e.target.value })} />
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <button className="kt-btn sm" aria-pressed={filters.needsReview} onClick={() => setF({ needsReview: !filters.needsReview })}>
@@ -161,7 +167,7 @@ export default function SegmentList() {
           <div style={{ height: virt.getTotalSize(), position: 'relative' }}>
             {virt.getVirtualItems().map((v) => {
               const s = visible[v.index]
-              return <Row key={s.id} seg={s} top={v.start} color={colors.get(s.speaker_id ?? '') ?? '#5b6cff'} selected={selected.has(s.id)} active={activeId === s.id} onPick={pick} />
+              return <Row key={s.id} seg={s} top={v.start} color={colors.get(s.speaker_id ?? '') ?? tone(null)} selected={selected.has(s.id)} active={activeId === s.id} onPick={pick} aiOnly={aiOnly} />
             })}
           </div>
         )}

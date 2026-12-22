@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ClipboardPaste, Copy, Rocket, Scissors, Sparkles } from 'lucide-react'
+import { ClipboardPaste, Copy, RefreshCw, Rocket, Scissors, Sparkles } from 'lucide-react'
 import { api } from '../../lib/api'
 import { useSel } from '../../lib/store'
 import type { DiffOp, Revision, Segment } from '../../lib/types'
@@ -7,7 +7,7 @@ import { BAND_COLOR, Button, Empty, FitMeter } from '../../components/ui'
 import { ago, secs } from '../../lib/format'
 import { toast } from '../../state/ui'
 import { useStudio } from '../store'
-import { Section, WordDiff, usePrimary } from '../bits'
+import { Section, WordDiff, useDubLang, usePrimary } from '../bits'
 import { useDebouncedValue } from '../hooks'
 
 interface FitOut {
@@ -32,6 +32,18 @@ interface Option {
   text: string
   est_ms: number
   band: string
+  /** true when it lands in the length the AI was asked for (fills the slot for Shorten and Lengthen) */
+  fits?: boolean
+  /** how much of the slot it fills, in % */
+  pct?: number
+}
+interface SuggestOut {
+  options: Option[]
+  message: string
+  note?: string
+  now_ms: number
+  slot_ms: number
+  target_ms?: [number, number]
 }
 
 const copy = (t: string) => navigator.clipboard?.writeText(t).then(() => toast.info('Copied.'), () => toast.warn('Could not copy. Select the text and copy it by hand.'))
@@ -78,6 +90,7 @@ function Revisions({ seg }: { seg: Segment }) {
 
 export default function ScriptTab() {
   const ctl = useStudio()
+  const dubLang = useDubLang()
   const seg = usePrimary()
   const focusReq = useSel(ctl.store, (s) => s.focusReq)
   const nextSeg = useSel(ctl.store, (s) => (seg ? s.segments.find((x) => x.start >= seg.end - 0.001 && x.id !== seg.id && x.speaker_id === seg.speaker_id) : undefined))
@@ -86,7 +99,7 @@ export default function ScriptTab() {
   const [paste, setPaste] = useState('')
   const [pv, setPv] = useState<PasteOut | null>(null)
   const [opts, setOpts] = useState<Option[]>([])
-  const [aiNote, setAiNote] = useState<{ msg: string; nowMs: number } | null>(null)
+  const [aiNote, setAiNote] = useState<{ msg: string; note: string; nowMs: number; target?: [number, number] } | null>(null)
   const [ai, setAi] = useState<string | null>(null)
   const text = seg?.translation ?? ''
   const dText = useDebouncedValue(text, 350)
@@ -138,13 +151,9 @@ export default function ScriptTab() {
 
   const apply = async (regenerate: boolean) => {
     if (!pv) return
-    await ctl.flushNow()
-    const r = await api.post<Segment>(`/projects/${ctl.pid}/segments/${seg.id}/script/apply`, { text: pv.text, revision: seg.revision, regenerate }).catch(() => null)
-    if (r) {
-      ctl.replaceSegment(r)
+    if (await ctl.applyScript(seg.id, pv.text, regenerate)) {
       setPv(null)
       setPaste('')
-      if (regenerate) ctl.set((s) => ({ jobsRunning: s.jobsRunning + 1 }))
       toast.success(regenerate ? 'Replaced. Generating the new voice.' : 'Replaced. Voice is out of date until you regenerate.')
     }
   }
@@ -152,21 +161,17 @@ export default function ScriptTab() {
     setAi(mode)
     setOpts([])
     setAiNote(null)
-    const r = await api.post<{ options: Option[]; message: string; now_ms: number }>(`/projects/${ctl.pid}/segments/${seg.id}/script/suggest`, { mode }).catch(() => null)
+    const r = await api.post<SuggestOut>(`/projects/${ctl.pid}/segments/${seg.id}/script/suggest`, { mode }).catch(() => null)
     setAi(null)
     if (!r) return
     setOpts(r.options)
-    setAiNote({ msg: r.message, nowMs: r.now_ms })
+    setAiNote({ msg: r.message, note: r.note ?? '', nowMs: r.now_ms, target: r.target_ms })
   }
   /** Use one of the AI's options right away: no hidden preview, the new line is in the box at once. */
   const applyOption = async (o: Option, regenerate: boolean) => {
-    await ctl.flushNow()
-    const r = await api.post<Segment>(`/projects/${ctl.pid}/segments/${seg.id}/script/apply`, { text: o.text, revision: seg.revision, regenerate }).catch(() => null)
-    if (!r) return
-    ctl.replaceSegment(r)
+    if (!(await ctl.applyScript(seg.id, o.text, regenerate))) return
     setOpts([])
     setAiNote(null)
-    if (regenerate) ctl.set((s) => ({ jobsRunning: s.jobsRunning + 1 }))
     toast.success(regenerate ? 'Line replaced. Generating the new voice.' : 'Line replaced. The voice is out of date until you regenerate.')
   }
   const plainLen = text.replace(/\[[^\]]*\]/g, '').length
@@ -208,11 +213,11 @@ export default function ScriptTab() {
           <textarea
             id="target-text"
             ref={ta}
-            lang="hi"
+            lang={dubLang} dir="auto"
             className="kt-textarea deva min-h-28 text-base"
             value={text}
             onChange={(e) => ctl.queuePatch(seg.id, { translation: e.target.value })}
-            placeholder="Write the translation. Provider tags look like [laughs]."
+            placeholder="Write the translation. Voice tags look like [laughs]."
           />
           {fit?.bad_tags?.length ? <p className="m-0 mt-1 text-xs text-danger">These tags look wrong: {fit.bad_tags.join(', ')}. Tags look like [laughs].</p> : null}
         </div>
@@ -259,6 +264,15 @@ export default function ScriptTab() {
               <Sparkles size={12} /> {m[0].toUpperCase() + m.slice(1)}
             </Button>
           ))}
+          <Button
+            size="sm"
+            variant={seg.audio_stale ? 'primary' : undefined}
+            disabled={!text.trim()}
+            title="Makes new audio for the text in the Target line now. This uses the voice service, which is paid."
+            onClick={() => void ctl.regenerate([seg.id])}
+          >
+            <RefreshCw size={12} /> Regenerate
+          </Button>
         </div>
         {ai && <div className="mt-2 text-xs text-muted" role="status">The AI is writing options for this line...</div>}
         {aiNote?.msg && !ai && (
@@ -268,7 +282,14 @@ export default function ScriptTab() {
         )}
         {opts.length > 0 && (
           <div className="mt-2 text-xs text-muted">
-            Now about {secs(aiNote?.nowMs ?? 0)}, the slot is {secs(seg.end * 1000 - seg.start * 1000)}. Pick one to use it.
+            Now about {secs(aiNote?.nowMs ?? 0)}, the slot is {secs(seg.end * 1000 - seg.start * 1000)}
+            {aiNote?.target ? `, aiming for ${secs(aiNote.target[0])} to ${secs(aiNote.target[1])}` : ''}. "Use this" puts the text in the
+            Target line and updates the fit bar without making audio. "Regenerate" makes the audio. "Use and regenerate" does both.
+          </div>
+        )}
+        {aiNote?.note && !ai && opts.length > 0 && (
+          <div className="mt-2 rounded-r2 bg-s2 p-2 text-xs text-muted" role="status">
+            {aiNote.note}
           </div>
         )}
         {opts.length > 0 && (
@@ -276,11 +297,13 @@ export default function ScriptTab() {
             {opts.map((o, i) => (
               <li key={i} className="flex items-start gap-2 rounded-r2 bg-s2 p-2">
                 <div className="min-w-0 flex-1">
-                  <div lang="hi" className="deva">
+                  <div lang={dubLang} dir="auto" className="deva">
                     {o.text}
                   </div>
-                  <div className="mono text-xs" style={{ color: BAND_COLOR[o.band] }}>
-                    about {secs(o.est_ms)} ({o.band})
+                  <div className="mono text-xs" style={{ color: BAND_COLOR[o.fits === false ? 'amber' : o.band] }}>
+                    about {secs(o.est_ms)}
+                    {o.pct != null ? `, fills ${o.pct}% of the slot` : ''}
+                    {o.fits === true ? ' (fits)' : o.fits === false ? ' (closest found)' : ` (${o.band})`}
                   </div>
                 </div>
                 <div className="flex shrink-0 flex-col gap-1">
@@ -298,7 +321,7 @@ export default function ScriptTab() {
       </Section>
 
       <Section title="Paste a replacement" aside={<span className="text-xs text-faint">Ctrl+Shift+V</span>}>
-        <textarea lang="hi" className="kt-textarea deva" aria-label="Replacement text" placeholder="Paste a shorter or longer line written elsewhere" value={paste} onChange={(e) => setPaste(e.target.value)} />
+        <textarea lang={dubLang} dir="auto" className="kt-textarea deva" aria-label="Replacement text" placeholder="Paste a shorter or longer line written elsewhere" value={paste} onChange={(e) => setPaste(e.target.value)} />
         <Button className="mt-2" size="sm" disabled={!paste.trim()} onClick={() => preview(paste)}>
           <ClipboardPaste size={12} /> Show differences
         </Button>

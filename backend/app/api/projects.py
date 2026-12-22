@@ -15,9 +15,11 @@ from app.api.deps import page_out, paginate, rate_limit
 from app.audio import ff
 from app.auth.provider import Access, CurrentUser, current_user, get_access
 from app.connectors import registry
+from app.core.brand import scrub
 from app.core.config import get_settings
 from app.core.errors import ApiError, forbidden
 from app.core.ids import random_name
+from app.core.text import glossary_pairs
 from app.db.base import SessionLocal, get_db
 from app.jobs.queue import get_queue
 from app.models import (
@@ -28,13 +30,16 @@ from app.models import (
     Project,
     ProjectMember,
     Segment,
+    SegmentAudio,
     Speaker,
     User,
     Voice,
 )
+from app.models.core import now
 from app.pipeline.runner import LABELS, ORDER
 from app.services import voices as vsvc
 from app.services.common import audit, notify
+from app.services.languages import AUTO, can_transcribe, can_voice, name_of, normalize
 from app.services.languages import registry as lang_registry
 from app.storage.local import free_disk_ok, get_storage, sign_url
 
@@ -54,6 +59,11 @@ class ProjectIn(BaseModel):
     settings: dict = {}
 
 
+def _glossary(rows: list) -> list[dict]:
+    """Store each term with both key styles: the form sends source/target, the translators and QC read src/dst."""
+    return [{"source": s, "target": d, "src": s, "dst": d} for s, d in glossary_pairs(rows)]
+
+
 def project_out(p: Project, db: Session, role: str = "") -> dict:
     a = db.get(MediaAsset, p.media_asset_id) if p.media_asset_id else None
     total = db.query(func.count(Segment.id)).filter_by(project_id=p.id).scalar() or 0
@@ -65,8 +75,19 @@ def project_out(p: Project, db: Session, role: str = "") -> dict:
             "media": {"id": a.id, "status": a.status, "size": a.size, "received": a.received, "name": a.original_name,
                       "has_video": (p.settings or {}).get("has_video")} if a else None,
             "segments": total, "approved": done, "role": role,
-            "job": {"id": last.id, "status": last.status, "step": last.current_step, "error": last.error} if last else None,
+            "job": {"id": last.id, "status": last.status, "step": last.current_step, "error": scrub(last.error)} if last else None,
             "created_at": p.created_at.isoformat(), "updated_at": p.updated_at.isoformat()}
+
+
+def _check_languages(src: str, dub: str) -> None:
+    """A dub language the voice service cannot speak, or a video language the transcription service cannot hear,
+    is refused up front with a plain reason, instead of failing halfway through the pipeline."""
+    if dub and dub != AUTO and not can_voice(dub):
+        raise ApiError(400, f"Dubbing Studio cannot speak {name_of(dub)} yet, so it cannot be the dub language. "
+                            "You can still add it as a subtitle language.", "dub_language_unsupported")
+    if src and src != AUTO and not can_transcribe(src):
+        raise ApiError(400, f"Dubbing Studio cannot listen to {name_of(src)} speech yet, so it cannot be the language "
+                            "spoken in the video. You can still add it as a subtitle language.", "source_language_unsupported")
 
 
 @router.get("/languages")
@@ -101,11 +122,22 @@ def create_project(body: ProjectIn, user: CurrentUser = Depends(current_user), d
         raise ApiError(400, "Mode must be ai_only, ai_plus_linguist or full_linguist.", "bad_mode")
     if registry.uses_external_services() and not get_settings().workspace_consent:
         raise ApiError(403, "Your workspace has not agreed to send media to outside services. Ask an administrator to enable it.", "no_consent")
-    p = Project(name=body.name.strip(), owner_id=user.id, mode=body.mode, source_lang=body.source_lang, dub_lang=body.dub_lang,
-                subtitle_langs=[l for l in body.subtitle_langs if l != body.dub_lang], glossary=body.glossary,
-                settings={"qc_profile": "web", **body.settings})
+    src = AUTO if (body.source_lang or "").strip().lower() == AUTO else normalize(body.source_lang)
+    dub = normalize(body.dub_lang)
+    if not src or not dub or dub == AUTO:
+        raise ApiError(400, "Choose the language spoken in the video and the language of the dub.", "bad_language")
+    if src == dub:
+        raise ApiError(400, "The dub language must be different from the language spoken in the video.", "same_language")
+    _check_languages(src, dub)
+    subs = list(dict.fromkeys(normalize(x) for x in body.subtitle_langs if normalize(x) and normalize(x) not in (src, dub, AUTO)))
+    settings = {"qc_profile": "web", **body.settings}
+    if src == AUTO:
+        settings["auto_source"] = True
+    p = Project(name=body.name.strip(), owner_id=user.id, mode=body.mode, source_lang=src, dub_lang=dub,
+                subtitle_langs=subs, glossary=_glossary(body.glossary), settings=settings)
     db.add(p)
     db.flush()
+    get_storage().place_project(p.id, p.name)  # its folder on disk is named after the project
     db.add(ProjectMember(project_id=p.id, user_id=user.id, role="coordinator"))
     audit(db, user.id, "project.create", p.id)
     return project_out(p, db, user.role)
@@ -122,7 +154,19 @@ def patch_project(body: dict, a: Access = Depends(get_access), db: Session = Dep
     p = a.project
     for k in ("name", "source_lang", "dub_lang", "subtitle_langs", "glossary", "pronunciations", "non_speech_rules"):
         if k in body:
-            setattr(p, k, body[k])
+            val = body[k]
+            if k in ("source_lang", "dub_lang"):
+                val = normalize(val) if val != AUTO else val
+            elif k == "subtitle_langs":
+                val = list(dict.fromkeys(normalize(x) for x in (val or []) if normalize(x)))
+            elif k == "glossary":
+                val = _glossary(val or [])
+            setattr(p, k, val)
+    if p.source_lang == p.dub_lang:
+        raise ApiError(400, "The dub language must be different from the language spoken in the video.", "same_language")
+    if "dub_lang" in body or "source_lang" in body:
+        _check_languages(p.source_lang if "source_lang" in body else "", p.dub_lang if "dub_lang" in body else "")
+    p.subtitle_langs = [x for x in (p.subtitle_langs or []) if x not in (p.source_lang, p.dub_lang)]
     if "mode" in body:
         if body["mode"] not in MODES:
             raise ApiError(400, "Mode must be ai_only, ai_plus_linguist or full_linguist.", "bad_mode")
@@ -132,8 +176,22 @@ def patch_project(body: dict, a: Access = Depends(get_access), db: Session = Dep
         p.settings = {**old, **body["settings"]}
         if old.get("tts_model") != p.settings.get("tts_model"):  # provider/model change: only voice generation onward repeats
             db.query(Segment).filter_by(project_id=p.id).update({"audio_stale": True})
+    if "name" in body:
+        _rename_folder(db, p)
     audit(db, a.user.id, "project.update", p.id)
     return project_out(p, db, a.role)
+
+
+def _rename_folder(db: Session, p: Project) -> None:
+    """Follow a project rename on disk. Skipped while a job runs (it is reading/writing those files) or when Windows
+    holds a file open; the old folder then stays and keeps working, and the next rename (or the folder migration
+    command) tries again."""
+    if db.query(Job).filter(Job.project_id == p.id, Job.status.in_(["queued", "running"])).first():
+        return
+    try:
+        get_storage().place_project(p.id, p.name)
+    except Exception as e:  # noqa: BLE001  a folder name must never block saving the project
+        log.warning("project %s: folder not renamed: %s", p.id, e)
 
 
 @router.delete("/projects/{project_id}")
@@ -148,7 +206,7 @@ def delete_project(a: Access = Depends(get_access), db: Session = Depends(get_db
 
         destroy_clone(db, v, a.user.id)
     get_storage().delete_prefix(f"p/{a.project.id}")
-    audit(db, a.user.id, "project.delete", a.project.id)
+    audit(db, a.user.id, "project.delete", a.project.id, project_name=a.project.name, name=f"Project: {a.project.name}")
     db.delete(a.project)
     return {"ok": True}
 
@@ -259,8 +317,41 @@ def start_job(body: JobIn, a: Access = Depends(get_access), db: Session = Depend
 @router.get("/projects/{project_id}/jobs")
 def list_jobs(a: Access = Depends(get_access), db: Session = Depends(get_db)):
     jobs = db.query(Job).filter_by(project_id=a.project.id).order_by(Job.created_at.desc()).limit(20).all()
-    return {"items": [{"id": j.id, "kind": j.kind, "status": j.status, "step": j.current_step, "error": j.error,
+    return {"items": [{"id": j.id, "kind": j.kind, "status": j.status, "step": j.current_step, "error": scrub(j.error),
                        "created_at": j.created_at.isoformat()} for j in jobs]}
+
+
+_RUN_LABELS = {"mix": "Re-mixing the final audio", "qc_export": "Updating the export files", "download": "Updating the export files",
+               "voice": "Generating voice", "fit_audio": "Generating voice", "upload": "Processing the whole project"}
+
+
+def _plain_job(db: Session, j: Job) -> dict:
+    """What a running job is doing, in plain words, for the studio's progress bar."""
+    rows = {s.step: s for s in db.query(JobStep).filter_by(job_id=j.id)}
+    todo = [s for s in rows.values() if s.status != "skipped"]
+    pct = (sum(1.0 if s.status == "done" else (s.progress or 0.0) if s.status == "running" else 0.0 for s in todo) / len(todo)) if todo else 0.0
+    cur = next((s for s in todo if s.status == "running"), None)
+    p = j.payload or {}
+    if j.kind == "regen":
+        title = "Regenerating voice lines"
+    else:
+        title = _RUN_LABELS.get(p.get("from_step") or "upload") or ("Processing from the " + LABELS.get(p.get("from_step"), "start").lower() + " step")
+    t = now()
+    return {"id": j.id, "kind": j.kind, "status": j.status, "title": title,
+            "step": scrub(LABELS.get(cur.step, cur.step)) if cur else ("Waiting to start" if j.status == "queued" else ""),
+            "message": scrub(cur.message) if cur and cur.message else "", "progress": round(min(1.0, pct), 3),
+            "seconds": int((t - (j.created_at or t)).total_seconds()),
+            "stalled": bool(j.status == "running" and j.lease_expires is not None and j.lease_expires < t),
+            "cancelling": bool(j.cancel_requested), "steps_total": len(todo), "step_order": [n for n in ORDER if n in rows]}
+
+
+@router.get("/projects/{project_id}/jobs/active")
+def active_job(a: Access = Depends(get_access), db: Session = Depends(get_db)):
+    """The job that keeps this project busy right now (null when none): shown in the studio with progress and Cancel."""
+    get_queue().recover_orphans(db, a.project.id)
+    j = (db.query(Job).filter(Job.project_id == a.project.id, Job.status.in_(["queued", "running"]))
+         .order_by(Job.kind != "pipeline", Job.created_at).first())
+    return {"job": _plain_job(db, j) if j else None}
 
 
 @router.get("/projects/{project_id}/steps")
@@ -271,8 +362,8 @@ def steps(a: Access = Depends(get_access), db: Session = Depends(get_db)):
     for i, name in enumerate(ORDER):
         s = rows.get(name)
         out.append({"index": i + 1, "step": name, "label": LABELS[name], "status": s.status if s else "pending",
-                    "progress": s.progress if s else 0, "message": s.message if s else ""})
-    return {"job": {"id": j.id, "status": j.status, "error": j.error} if j else None, "steps": out, "state": a.project.state}
+                    "progress": s.progress if s else 0, "message": scrub(s.message) if s else ""})
+    return {"job": {"id": j.id, "status": j.status, "error": scrub(j.error)} if j else None, "steps": out, "state": a.project.state}
 
 
 @router.post("/projects/{project_id}/jobs/{job_id}/cancel")
@@ -388,12 +479,25 @@ def remove_member(user_id: str, a: Access = Depends(get_access), db: Session = D
 
 
 # ---- speakers --------------------------------------------------------------------------------
+def _proposal_out(s: Speaker, db: Session) -> dict | None:
+    """The voice "Pick best voices automatically" suggests for this speaker, not applied yet (None when there is none)."""
+    p = (s.settings or {}).get("voice_proposal")
+    v = db.get(Voice, p.get("voice_id")) if p and p.get("voice_id") else None
+    if not v:
+        return None
+    same = v.id == s.voice_id
+    return {"voice": {"id": v.id, "name": v.name, "provider": v.provider, "source": v.source, "in_account": v.in_account}, "score": p.get("score"),
+            "reasons": p.get("reasons") or [], "same_as_current": same,
+            # the voice is already the speaker's, but some lines still play older audio: "Use this voice" remakes just those
+            "lines_need_audio": len(_lines_needing_audio(db, s)) if same else 0}
+
+
 def speaker_out(s: Speaker, db: Session) -> dict:
     v = db.get(Voice, s.voice_id) if s.voice_id else None
     return {"id": s.id, "label": s.label, "name": s.name, "gender": s.gender, "age": s.age, "notes": s.notes, "color": s.color,
             "voice_id": s.voice_id, "voice": {"id": v.id, "name": v.name, "provider": v.provider, "source": v.source} if v else None,
             "voice_locked": s.voice_locked, "settings": s.settings, "voice_match": (s.settings or {}).get("voice_match"),
-            "profile": (s.settings or {}).get("profile"),
+            "profile": (s.settings or {}).get("profile"), "voice_proposal": _proposal_out(s, db),
             "retranslate_needed": bool((s.settings or {}).get("translated_with") and (s.settings or {})["translated_with"].get("gender", "") != (s.gender or "")),
             "consent": bool(v and v.consent_id) if v else None}
 
@@ -413,7 +517,9 @@ def patch_speaker(sid: str, body: dict, a: Access = Depends(get_access), db: Ses
         if k in body:
             setattr(s, k, body[k])
     if "gender" in body or "age" in body:  # the user knows best: this is final and never needs confirming again
-        s.settings = {**(s.settings or {}), "profile": {"confidence": 1.0, "evidence": "set by you", "source": "manual", "needs_confirmation": False}}
+        old = (s.settings or {}).get("profile") or {}
+        s.settings = {**(s.settings or {}), "profile": {**old, "confidence": 1.0, "evidence": "set by you", "source": "manual", "needs_confirmation": False,
+                                                        "checks": []}}
     if "voice_id" in body and body["voice_id"] != s.voice_id:
         if s.voice_locked and not body.get("unlock"):
             raise ApiError(409, "This speaker's voice is locked. Unlock it first.", "voice_locked")
@@ -427,7 +533,7 @@ def patch_speaker(sid: str, body: dict, a: Access = Depends(get_access), db: Ses
 
 @router.post("/projects/{project_id}/speakers/{sid}/retranslate")
 def retranslate_speaker(sid: str, a: Access = Depends(get_access), db: Session = Depends(get_db)):
-    """Write this speaker's lines again, now that their gender is right. Their current Hindi text is replaced."""
+    """Write this speaker's lines again, now that their gender is right. Their current dub text is replaced."""
     a.require_manage()
     s = db.get(Speaker, sid)
     if not s or s.project_id != a.project.id:
@@ -444,37 +550,168 @@ def retranslate_speaker(sid: str, a: Access = Depends(get_access), db: Session =
 
 @router.post("/projects/{project_id}/speakers/auto-voices")
 def auto_voices(body: dict, a: Access = Depends(get_access), db: Session = Depends(get_db)):
-    """Cast every speaker with the best-fitting voice (gender, age, accent, tone; no two speakers share a voice).
-    dry_run=true only shows the choice. include_library also searches the voice library (a chosen voice is then added to the account)."""
+    """Cast every speaker with the best-fitting voice (gender, age, profession, tone, native to the dub language; no two speakers
+    share a voice). dry_run=true only shows the choice. include_library also searches the voice library (a chosen voice is then
+    added to the account)."""
+    from app.db.base import share_session
+
+    with share_session(db):  # the outside calls made while casting log to this request's session (no SQLite lock wait)
+        return _auto_voices(body, a, db)
+
+
+def _auto_voices(body: dict, a: Access, db: Session) -> dict:
     a.require_manage()
+    from app.pipeline.steps_media import deep_casting
     from app.services import voice_match as vmatch
 
     speakers = db.query(Speaker).filter_by(project_id=a.project.id).order_by(Speaker.label).all()
     if body.get("speaker_ids"):
         speakers = [s for s in speakers if s.id in body["speaker_ids"]]
     include_library = bool(body.get("include_library", vmatch.wants_library(a.project)))
-    if body.get("redetect") and not body.get("dry_run"):  # listen to each speaker again before casting
-        from app.pipeline.steps_media import _load_transcript, describe_speaker, store_profile
+    propose = bool(body.get("propose"))  # only suggest a voice per speaker; "Use this voice" applies it later
+    if body.get("redetect") and (propose or not body.get("dry_run")):  # listen to each speaker again before casting
+        from app.pipeline.steps_media import (
+            _load_transcript,
+            describe_content,
+            describe_speakers,
+            store_profile,
+        )
 
         tr = _load_transcript(db, a.project.id)
+        if not body.get("speaker_ids"):
+            describe_content(a.project, tr)  # what kind of video this is (a children's cartoon, a lecture...): every voice must suit it
+            db.flush()
+        profiles = describe_speakers(a.project, tr, [s.label for s in speakers])  # all speakers at the same time
         for s in speakers:
-            if (s.settings or {}).get("profile", {}).get("source") == "manual":
-                continue  # the user set this one by hand: never overwrite it
             try:
-                prof = describe_speaker(a.project, tr, s.label)
-                if prof.gender or prof.age or prof.tone:
+                prof = profiles[s.label]
+                old = (s.settings or {}).get("profile") or {}
+                if old.get("source") == "manual":
+                    # the user set gender and age by hand: keep them, refresh only the role and the wanted voice
+                    keep = {k: getattr(prof, k) for k in ("profession", "voice_style", "casting_brief", "role", "source_voice") if getattr(prof, k)}
+                    s.settings = {**(s.settings or {}), "profile": {**old, **keep}}
+                    s.notes = prof.tone or s.notes
+                elif prof.gender or prof.age or prof.tone:
                     store_profile(s, prof)
             except Exception as exc:  # noqa: BLE001  one speaker that cannot be re-judged keeps what is known and never blocks the casting
                 log.warning("could not re-judge %s: %s", s.label, exc)
+        from app.pipeline.steps_media import check_speakers
+
+        check_speakers(a.project, tr, speakers)  # the profile against the speaker's own audio (free)
         db.flush()
     library_found = vmatch.search_library(db, a.project, speakers) if include_library else 0
+    avoid: dict[str, set[str]] = {}
+    if propose:
+        for s in speakers:
+            st = dict(s.settings or {})
+            gone = list(st.get("voice_avoid") or [])
+            if body.get("different"):
+                # the user wants a different voice: the one they have and the one last suggested are not offered again
+                for vid in (s.voice_id, (st.get("voice_proposal") or {}).get("voice_id")):
+                    if vid and vid not in gone:
+                        gone.append(vid)
+                st["voice_avoid"] = gone[-20:]
+                s.settings = st
+            avoid[s.id] = set(gone)
     res = vmatch.auto_assign(db, a.project, speakers, include_library=include_library, reset_lines=bool(body.get("reset_lines")),
-                             dry_run=bool(body.get("dry_run")))
-    if not body.get("dry_run"):
+                             dry_run=bool(body.get("dry_run")) or propose, avoid=avoid,
+                             deep=deep_casting(a.project) and not (body.get("dry_run") and not propose),
+                             fresh_listen=bool(body.get("redetect")))
+    if propose:  # nothing changes yet: each speaker keeps a suggestion that "Use this voice" applies
+        by_id = {s.id: s for s in speakers}
+        for r in res:
+            s = by_id.get(r["id"])
+            if s is None or not r.get("voice"):
+                continue
+            s.settings = {**(s.settings or {}), "voice_proposal": {"voice_id": r["voice"]["id"], "score": r.get("score"), "reasons": r.get("reasons") or []}}
+        for s in speakers:  # no new voice found (every fitting voice was turned down): no stale suggestion is left behind
+            if not any(r["id"] == s.id and r.get("voice") for r in res) and (s.settings or {}).get("voice_proposal"):
+                s.settings = {k: v for k, v in s.settings.items() if k != "voice_proposal"}
+        audit(db, a.user.id, "speaker.propose_voices", a.project.id, None, count=len(res))
+        db.flush()
+        res = [{**r, "speaker": speaker_out(by_id[r["id"]], db)} for r in res if r["id"] in by_id]
+    elif not body.get("dry_run"):
+        for s in speakers:  # a voice was just given: an older suggestion no longer applies
+            if (s.settings or {}).get("voice_proposal"):
+                s.settings = {k: v for k, v in s.settings.items() if k != "voice_proposal"}
         audit(db, a.user.id, "speaker.auto_voices", a.project.id, None, count=len(res))
         db.flush()
-    return {"items": res, "dry_run": bool(body.get("dry_run")), "library_found": library_found,
+    return {"items": res, "dry_run": bool(body.get("dry_run")) or propose, "proposed": propose, "library_found": library_found,
             "stale": db.query(Segment).filter_by(project_id=a.project.id, audio_stale=True).count()}
+
+
+def _speaker_lines(db: Session, a: Access, s: Speaker) -> list[Segment]:
+    """The speaker's lines that have words to voice (and that this user may change)."""
+    return [x for x in _voiced_lines(db, s) if a.segment_allowed(x)]
+
+
+def _voiced_lines(db: Session, s: Speaker) -> list[Segment]:
+    return db.query(Segment).filter(Segment.speaker_id == s.id, Segment.translation != "", Segment.kind != "effort_non_speech").all()
+
+
+def _lines_needing_audio(db: Session, s: Speaker, lines: list[Segment] | None = None) -> list[Segment]:
+    """Lines that do not yet play the speaker's own voice: audio out of date, none at all, or made with another voice."""
+    lines = _voiced_lines(db, s) if lines is None else lines
+    ids = [x.active_audio_id for x in lines if x.active_audio_id]
+    made_with = {a.id: a.voice_id for a in db.query(SegmentAudio).filter(SegmentAudio.id.in_(ids)).all()} if ids else {}
+    want = lambda x: x.voice_override_id or s.voice_id  # noqa: E731
+    return [x for x in lines if x.audio_stale or not x.active_audio_id or made_with.get(x.active_audio_id) != want(x)]
+
+
+@router.post("/projects/{project_id}/speakers/{sid}/apply-voice")
+def apply_voice(sid: str, body: dict, a: Access = Depends(get_access), db: Session = Depends(get_db)):
+    """Give a speaker a voice (the one "Pick best voices automatically" suggested, or voice_id) for ALL their lines, and with
+    regenerate make their audio again in one go. dry_run only says how many lines and roughly what it costs (nothing changes).
+    Lines that had their own voice use the speaker's voice again."""
+    a.require_manage()
+    s = db.get(Speaker, sid)
+    if not s or s.project_id != a.project.id:
+        raise ApiError(404, "That speaker was not found.", "not_found")
+    prop = (s.settings or {}).get("voice_proposal") or {}
+    vid = body.get("voice_id") or prop.get("voice_id")
+    if not vid:
+        raise ApiError(422, "There is no suggested voice yet. Press 'Pick best voices automatically' first.", "no_proposal")
+    v = vsvc.require_voice(db, vid)
+    lines = _speaker_lines(db, a, s)
+    if v.id == s.voice_id and not any(x.voice_override_id and x.voice_override_id != v.id for x in lines):
+        lines = _lines_needing_audio(db, s, lines)  # the voice stays: only lines that do not play it yet are made again
+    regenerate = bool(body.get("regenerate"))
+    if body.get("dry_run"):
+        from app.core.text import strip_tags
+
+        chars = sum(len(strip_tags(x.translation)) for x in lines)
+        try:
+            per = float(registry.get("tts").cost_per_unit_usd or 0.0)
+        except Exception:  # noqa: BLE001  no estimate is better than no answer
+            per = 0.0
+        return {"voice": {"id": v.id, "name": v.name, "in_account": v.in_account}, "lines": len(lines), "chars": chars,
+                "est_usd": round(chars * per, 2), "same_as_current": v.id == s.voice_id}
+    if s.voice_locked and v.id != s.voice_id and not body.get("unlock"):
+        raise ApiError(409, "This speaker's voice is locked. Unlock it first.", "voice_locked")
+    vsvc.ensure_in_account(db, v, a.user.id)
+    changed = s.voice_id != v.id
+    s.voice_id = v.id
+    settings = dict(s.settings or {})
+    if prop.get("voice_id") == v.id:  # the suggestion is now the voice: keep why it was chosen, drop the suggestion
+        settings["voice_match"] = {"auto": True, "score": prop.get("score"), "reasons": prop.get("reasons") or [], "voice": v.name}
+        settings.pop("voice_proposal", None)
+    elif changed:
+        settings["voice_match"] = {"auto": False, "reasons": [], "voice": v.name}
+    s.settings = settings
+    q = db.query(Segment).filter_by(speaker_id=s.id)
+    q.filter(Segment.voice_override_id.isnot(None)).update({"voice_override_id": None, "audio_stale": True})
+    if changed:
+        q.update({"audio_stale": True})
+    audit(db, a.user.id, "speaker.voice", a.project.id, s.id, voice=v.id, regenerate=regenerate)
+    db.flush()
+    job_id, count = None, 0
+    if regenerate:
+        from app.api.segments import _regen
+
+        ids = [x.id for x in lines]
+        if ids:
+            job_id, count = _regen(db, a, ids), len(ids)
+    return {"speaker": speaker_out(s, db), "count": count, "job_id": job_id, "changed": changed}
 
 
 @router.post("/projects/{project_id}/speakers/merge")

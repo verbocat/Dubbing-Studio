@@ -10,6 +10,12 @@ export function usePrimary(): Segment | null {
 }
 
 /** AI only: the pipeline never waits for a person, so approval controls are hidden. */
+/** The dub language code ('hi', 'es', 'ja'...), for the lang attribute of dub text so fonts and line breaks fit it. */
+export function useDubLang(): string {
+  const ctl = useStudio()
+  return useSel(ctl.store, (s) => s.project?.dub_lang ?? '')
+}
+
 export function useAiOnly(): boolean {
   const ctl = useStudio()
   return useSel(ctl.store, (s) => s.project?.mode === 'ai_only')
@@ -28,8 +34,9 @@ export function Section({ title, children, aside }: { title: string; children: R
 }
 
 export function WordDiff({ diff }: { diff: DiffOp[] }) {
+  const dubLang = useDubLang()
   return (
-    <p lang="hi" className="deva m-0 leading-relaxed">
+    <p lang={dubLang} dir="auto" className="deva m-0 leading-relaxed">
       {diff.map((d, i) =>
         d.op === 'equal' ? (
           <span key={i}>{d.text} </span>

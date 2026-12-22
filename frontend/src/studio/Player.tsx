@@ -2,14 +2,17 @@ import { useEffect, useRef, useState } from 'react'
 import { Pause, Play, Repeat, SkipBack, SkipForward, StepBack, StepForward } from 'lucide-react'
 import { api } from '../lib/api'
 import { useSel } from '../lib/store'
-import type { Cue, MediaUrls } from '../lib/types'
+import type { Cue, Language, MediaUrls, SubtitleTrack } from '../lib/types'
 import { Button } from '../components/ui'
+import { useAuth } from '../state/auth'
+import { confirm, toast } from '../state/ui'
 import { tc } from '../lib/format'
 import { useStudio } from './store'
 import { useEngine } from './ctx'
+import { SPEEDS } from './engine'
 import { useClockRef, useDebouncedValue, useIsPlaying, usePlayhead } from './hooks'
 
-function Subtitle({ cues }: { cues: Cue[] }) {
+function Subtitle({ cues, lang }: { cues: Cue[]; lang: string }) {
   const [text, setText] = useState('')
   const last = useRef(-2)
   usePlayhead((t) => {
@@ -31,7 +34,7 @@ function Subtitle({ cues }: { cues: Cue[] }) {
   })
   if (!text) return null
   return (
-    <div lang="hi" className="deva pointer-events-none absolute inset-x-4 bottom-3 text-center text-lg font-semibold leading-snug text-white" style={{ textShadow: '0 1px 3px #000, 0 0 8px #000' }}>
+    <div lang={lang} dir="auto" className="deva pointer-events-none absolute inset-x-4 bottom-3 text-center text-lg font-semibold leading-snug text-white" style={{ textShadow: '0 1px 3px #000, 0 0 8px #000' }}>
       <span className="whitespace-pre-line rounded bg-black/55 px-2 py-0.5 box-decoration-clone">{text}</span>
     </div>
   )
@@ -49,7 +52,13 @@ export default function Player() {
   const video = useRef<HTMLVideoElement>(null)
   const [urls, setUrls] = useState<MediaUrls>({})
   const [cues, setCues] = useState<Cue[]>([])
-  const [showSubs, setShowSubs] = useState(true)
+  const [subLang, setSubLang] = useState<string | null>(null) // null = not chosen yet (shows the dub), '' = off
+  const [tracks, setTracks] = useState<SubtitleTrack[]>([])
+  const [exportDefault, setExportDefault] = useState('')
+  const [allLangs, setAllLangs] = useState<Language[]>([])
+  const [adding, setAdding] = useState(false)
+  const [speed, setSpeed] = useState(() => engine.playbackSpeed)
+  const { isStaff } = useAuth()
   const playing = useIsPlaying()
   const monitor = useSel(ctl.store, (s) => s.monitor)
   const loop = useSel(ctl.store, (s) => s.loop)
@@ -102,16 +111,78 @@ export default function Player() {
     return () => engine.detach()
   }, [engine, hasSrc])
 
-  const lang = project?.dub_lang
+  // which subtitle languages this project has (dub, original speech, extras chosen at upload or added here)
   useEffect(() => {
-    if (!lang) return
+    const ac = new AbortController()
+    api
+      .get<{ items: SubtitleTrack[]; default: string }>(`/projects/${ctl.pid}/subtitles`, { signal: ac.signal, quiet: true })
+      .then((r) => {
+        setTracks(r.items)
+        setExportDefault(r.default)
+      })
+      .catch(() => {})
+    return () => ac.abort()
+  }, [ctl, subVersion, project?.subtitle_langs, project?.source_lang])
+
+  // the choice is remembered per project on this computer
+  useEffect(() => {
+    const saved = localStorage.getItem(`subs:${ctl.pid}`)
+    if (saved !== null) setSubLang(saved)
+  }, [ctl.pid])
+  const lang = subLang ?? project?.dub_lang ?? ''
+  const pickSub = (v: string) => {
+    setSubLang(v)
+    localStorage.setItem(`subs:${ctl.pid}`, v)
+  }
+
+  useEffect(() => {
+    if (!lang) {
+      setCues([])
+      return
+    }
     const ac = new AbortController()
     api
       .get<{ cues: Cue[] }>(`/projects/${ctl.pid}/subtitles/${lang}`, { signal: ac.signal, quiet: true })
       .then((r) => setCues(r.cues))
-      .catch(() => {})
+      .catch(() => setCues([]))
     return () => ac.abort()
   }, [ctl, lang, subVersion])
+
+  const startAdd = () => {
+    setAdding(true)
+    if (!allLangs.length)
+      api
+        .get<{ items: Language[] }>('/languages', { quiet: true })
+        .then((r) => setAllLangs(r.items))
+        .catch(() => {})
+  }
+  const addLanguage = async (code: string) => {
+    setAdding(false)
+    if (!code) return
+    const name = allLangs.find((l) => l.code === code)?.name ?? code
+    const ok = await confirm({
+      title: `Make ${name} subtitles?`,
+      body: 'The original lines are sent to the translation service. On a paid service this costs money.',
+      confirmLabel: 'Make subtitles',
+    })
+    if (!ok) return
+    try {
+      const r = await api.post<{ items: SubtitleTrack[]; translated: number }>(`/projects/${ctl.pid}/subtitles/${code}/generate`, {})
+      setTracks(r.items)
+      pickSub(code)
+      toast.success(`${name} subtitles are ready.`)
+    } catch {
+      /* the api layer shows the error */
+    }
+  }
+  const toggleExportDefault = async (on: boolean) => {
+    try {
+      const r = await api.put<{ default: string }>(`/projects/${ctl.pid}/subtitles/default`, { lang: on ? lang : '' })
+      setExportDefault(r.default)
+    } catch {
+      /* shown by the api layer */
+    }
+  }
 
   const src = urls.video ?? urls.original_audio
   const hasVideo = !!urls.video
@@ -140,7 +211,7 @@ export default function Player() {
           <div className="p-6 text-center text-muted">No media yet.</div>
         )}
         {!hasVideo && src && <div className="p-6 text-center text-muted">This project is audio only. Use the timeline to review.</div>}
-        {showSubs && <Subtitle cues={cues} />}
+        {lang && <Subtitle cues={cues} lang={lang} />}
       </div>
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-s4 bg-s1 p-2">
         <Button icon size="sm" aria-label="Go to start" action="transport.go_start" onClick={() => engine.seek(0)}>
@@ -172,6 +243,25 @@ export default function Player() {
         >
           <Repeat size={14} />
         </Button>
+        <label className="ml-1 flex items-center gap-1 text-xs text-muted" title="Playback speed. Video, dub and final mix all play at this speed, with the voice pitch kept.">
+          Speed
+          <select
+            className="kt-select !min-h-[28px] !w-auto !py-0 text-xs"
+            aria-label="Playback speed"
+            value={speed}
+            onChange={(e) => {
+              const v = Number(e.target.value)
+              engine.setSpeed(v)
+              setSpeed(engine.playbackSpeed)
+            }}
+          >
+            {SPEEDS.map((v) => (
+              <option key={v} value={v}>
+                {v === 1.25 ? '1.25' : v.toFixed(1)}x
+              </option>
+            ))}
+          </select>
+        </label>
         <span className="mono ml-1 text-sm" aria-label="Current time">
           <span ref={clock}>00:00.00</span> <span className="text-faint">/ {tc(project?.duration ?? 0)}</span>
         </span>
@@ -182,8 +272,42 @@ export default function Player() {
           {mon('mix', 'Final mix', '3')}
         </div>
         <label className="ml-2 flex items-center gap-1 text-xs text-muted">
-          <input type="checkbox" checked={showSubs} onChange={(e) => setShowSubs(e.target.checked)} /> Subtitles
+          Subtitles
+          <select
+            className="kt-select !min-h-[28px] !w-auto !py-0 text-xs"
+            aria-label="Subtitle language"
+            value={lang}
+            onChange={(e) => (e.target.value === '+add' ? startAdd() : pickSub(e.target.value))}
+          >
+            <option value="">Off</option>
+            {tracks.map((t) => (
+              <option key={t.code} value={t.code}>
+                {t.name}
+                {t.kind === 'dub' ? ' (dub)' : t.kind === 'source' ? ' (original)' : ''}
+                {t.ready ? '' : ' (not made yet)'}
+              </option>
+            ))}
+            {lang && !tracks.some((t) => t.code === lang) && <option value={lang}>{lang}</option>}
+            {isStaff && <option value="+add">+ Add a language</option>}
+          </select>
         </label>
+        {adding && (
+          <select autoFocus className="kt-select !min-h-[28px] !w-auto !py-0 text-xs" aria-label="Language to add" value="" onChange={(e) => void addLanguage(e.target.value)} onBlur={() => setAdding(false)}>
+            <option value="">Choose a language</option>
+            {allLangs
+              .filter((l) => !tracks.some((t) => t.code === l.code))
+              .map((l) => (
+                <option key={l.code} value={l.code}>
+                  {l.name}
+                </option>
+              ))}
+          </select>
+        )}
+        {isStaff && lang && (
+          <label className="flex items-center gap-1 text-xs text-muted" title="The exported video holds every subtitle language as a track. This one is switched on when the video starts.">
+            <input type="checkbox" checked={exportDefault === lang} onChange={(e) => void toggleExportDefault(e.target.checked)} /> On in export
+          </label>
+        )}
       </div>
     </section>
   )

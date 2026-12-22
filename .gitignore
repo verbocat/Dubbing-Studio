@@ -16,3 +16,6 @@ dist/
 *.db-shm
 playwright-report/
 test-results/
+
+_claude_*.tgz
+*.tgz

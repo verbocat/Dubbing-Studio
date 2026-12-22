@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Check, Lock, LockOpen, MessageSquareWarning, Play, RefreshCw, Undo2, Upload } from 'lucide-react'
 import { api } from '../../lib/api'
 import { useSel } from '../../lib/store'
-import type { Comment, Revision, Segment, Take } from '../../lib/types'
-import { Button, Empty, Field, SegStatusBadge } from '../../components/ui'
+import type { Comment, Revision, Segment, Speaker, Take, Voice } from '../../lib/types'
+import { Button, Empty, Field } from '../../components/ui'
 import { ago, tc } from '../../lib/format'
 import { toast } from '../../state/ui'
 import { useStudio } from '../store'
@@ -11,8 +11,23 @@ import { useEngine } from '../ctx'
 import { Section, WordDiff, num, useAiOnly, useMyVoices, usePrimary } from '../bits'
 import { BatchActing, BatchTweaks, InstantTweaks } from '../tweaks'
 import { LibraryVoiceButton } from '../libraryVoice'
+import { LineStatusBadge, lineTag } from '../lineStatus'
 
 const OWN = '__own__' // clears the line's own voice, so the speaker's voice is used
+
+/** The first choice of "Voice for this line": the voice this line's speaker really uses, by name. */
+export function speakerVoiceLabel(spk: Speaker | undefined, voices: Voice[]): string {
+  if (!spk) return "Speaker's voice (no speaker on this line)"
+  const name = spk.voice?.name || (spk.voice_id ? voices.find((v) => v.id === spk.voice_id)?.name : '')
+  if (name) return `${name} (${spk.name}'s voice)`
+  return `${spk.name}'s voice (no voice chosen yet)`
+}
+
+/** A voice chosen for just this line that is not in your voice list: name it if another speaker uses it. */
+function otherVoiceName(id: string, speakers: Speaker[]): string {
+  const v = speakers.find((s) => s.voice?.id === id)?.voice
+  return v ? `${v.name} (${v.source})` : 'Voice chosen for this line'
+}
 
 function Bulk() {
   const ctl = useStudio()
@@ -22,9 +37,9 @@ function Bulk() {
   const ids = [...sel]
   const aiOnly = useAiOnly()
   const bulk = async (action: string, value?: unknown) => {
-    const r = await ctl.post<{ count: number }>('/segments/bulk', { ids, action, value: { value } })
+    const r = await ctl.bulk({ ids }, action, { value })
     if (r) {
-      toast.success(`Updated ${r.count} lines.`)
+      toast.success(action === 'regenerate' ? `Generating voice for ${r.count} lines.` : `Updated ${r.count} lines.`)
       ctl.refreshSegments()
     }
   }
@@ -121,11 +136,7 @@ function Takes({ seg }: { seg: Segment }) {
             <Button
               size="sm"
               onClick={async () => {
-                const r = await ctl.post<Segment>(`/segments/${seg.id}/takes/${t.audio_id}/activate`)
-                if (r) {
-                  ctl.replaceSegment(r)
-                  load()
-                }
+                if (await ctl.switchTake(seg.id, t.audio_id)) load()
               }}
             >
               Use this
@@ -218,7 +229,7 @@ function Comments({ seg }: { seg: Segment }) {
         {!items.length && <li className="text-muted">No comments yet.</li>}
       </ul>
       <div className="flex gap-2">
-        <input className="kt-input" lang="hi" aria-label="Add a comment" placeholder="Add a comment" value={text} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && text.trim() && (void post())} />
+        <input className="kt-input" dir="auto" aria-label="Add a comment" placeholder="Add a comment" value={text} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && text.trim() && (void post())} />
         <Button disabled={!text.trim()} onClick={post}>
           Post
         </Button>
@@ -273,14 +284,14 @@ export default function SegmentTab() {
 
   return (
     <div>
-      <Section title="Line" aside={<SegStatusBadge status={seg.status} />}>
+      <Section title="Line" aside={<LineStatusBadge seg={seg} aiOnly={aiOnly} />}>
         <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-muted">
           <span className="mono">
             {tc(seg.start)} - {tc(seg.end)}
           </span>
           <span>revision {seg.revision}</span>
           {seg.changed_since_approval && <span className="kt-badge warn">changed since approval</span>}
-          {seg.audio_stale && <span className="kt-badge warn">audio out of date</span>}
+          {seg.audio_stale && !lineTag(seg, aiOnly).busy && lineTag(seg, aiOnly).label !== 'audio out of date' && <span className="kt-badge warn">audio out of date</span>}
           {seg.status_reason && <span className="text-faint">{seg.status_reason}</span>}
         </div>
         <div className="flex flex-wrap gap-2">
@@ -303,7 +314,7 @@ export default function SegmentTab() {
 
       {!aiOnly && (
       <Section title="Request changes">
-        <textarea ref={reqRef} className="kt-textarea" lang="hi" aria-label="What should change?" placeholder="What should change on this line?" value={req} onChange={(e) => setReq(e.target.value)} />
+        <textarea ref={reqRef} className="kt-textarea" dir="auto" aria-label="What should change?" placeholder="What should change on this line?" value={req} onChange={(e) => setReq(e.target.value)} />
         <Button
           className="mt-2"
           action="dub.request_changes"
@@ -319,9 +330,12 @@ export default function SegmentTab() {
       )}
 
       <Section title="Voice and mix">
-        <Field label="Voice for this line" htmlFor="vo">
+        <Field label="Voice for this line" htmlFor="vo" hint="The first choice is the voice the speaker uses. Pick another voice to use it for this line only.">
           <select id="vo" className="kt-select" value={seg.voice_override_id ?? ''} onChange={(e) => ctl.queuePatch(seg.id, { voice_override_id: e.target.value || null })}>
-            <option value="">Speaker's own voice</option>
+            <option value="">{speakerVoiceLabel(speakers.find((s) => s.id === seg.speaker_id), voices)}</option>
+            {seg.voice_override_id && !voices.some((v) => v.id === seg.voice_override_id) && (
+              <option value={seg.voice_override_id}>{otherVoiceName(seg.voice_override_id, speakers)}</option>
+            )}
             {voices.map((v) => (
               <option key={v.id} value={v.id}>
                 {v.name} ({v.source})

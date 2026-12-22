@@ -6,6 +6,7 @@ Key comes from ELEVENLABS_API_KEY (never logged).
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 import httpx
@@ -30,6 +31,7 @@ from app.connectors.base import (
 from app.core.text import strip_tags
 from app.core.timebase import SR
 from app.services import tone
+from app.services.languages import normalize
 
 BASE = "https://api.elevenlabs.io"
 TAG_MODELS = ("eleven_v3", "eleven_v4")
@@ -69,7 +71,9 @@ class ElevenLabsScribe(TranscriptionConnector):
     def transcribe(self, audio_path, language, diarize=True) -> TranscriptResult:
         data = {"model_id": self.cfg.get("model", "scribe_v2"), "diarize": str(diarize).lower(),
                 "timestamps_granularity": "word", "tag_audio_events": "true"}
-        if language:
+        if diarize and self.cfg.get("diarization_threshold"):  # 0.1-0.4: lower = more speakers told apart (default about 0.22)
+            data["diarization_threshold"] = str(self.cfg["diarization_threshold"])
+        if language and language != "auto":  # empty or "auto": Scribe detects the language itself
             data["language_code"] = language
         with _client(self.timeout_s * 10) as c, open(audio_path, "rb") as f:
             r = _check(c.post("/v1/speech-to-text", data=data, files={"file": (Path(audio_path).name, f, "audio/wav")}))
@@ -95,10 +99,25 @@ def _sound_for(tag_text: str) -> str:
     return next((s for k, s in _SOUNDS if k in low), "hmm")
 
 
+FALLBACK_RATE = 24000  # every plan
+HIFI_RATE = 44100  # full band (voice up to ~20 kHz instead of 12 kHz); some plans refuse it, then FALLBACK_RATE is used
+
+
 class ElevenLabsTTS(TTSConnector):
     name = "elevenlabs_tts"
     cost_per_unit_usd = 0.30 / 1000  # per character (approximate)
     concurrency = 4
+    _rate_refused = False  # set once the service refused HIFI_RATE for this account (per process)
+
+    def _out_rate(self) -> int:
+        """Sample rate to ask for: connectors.yaml elevenlabs_tts.sample_rate (default 44100), unless refused before."""
+        try:
+            want = int(self.cfg.get("sample_rate", HIFI_RATE))
+        except (TypeError, ValueError):
+            want = HIFI_RATE
+        if want not in (16000, 22050, 24000, 44100, 48000):
+            want = HIFI_RATE
+        return FALLBACK_RATE if (want != FALLBACK_RATE and ElevenLabsTTS._rate_refused) else want
 
     def health(self):
         return _health()
@@ -135,58 +154,142 @@ class ElevenLabsTTS(TTSConnector):
                 body["voice_settings"]["stability"] = stab
             if not tagged and (sty := tone.style(req.delivery)):
                 body["voice_settings"]["style"] = sty
-        if req.language and self._model(req.model) not in TAG_MODELS:
-            body["language_code"] = req.language
+        lang = normalize(req.language) if req.language and req.language != "auto" else ""
+        if lang:  # tells the model which language the text is in (eleven_v3 and the multilingual models take ISO 639-1 codes)
+            body["language_code"] = lang
+        rate_hz = self._out_rate()
         with _client(self.timeout_s) as c:
-            r = _check(c.post(f"/v1/text-to-speech/{req.voice_id}", params={"output_format": "pcm_24000"}, json=body))
+            def post():
+                return c.post(f"/v1/text-to-speech/{req.voice_id}", params={"output_format": f"pcm_{rate_hz}"}, json=body)
+
+            r = post()
+            if rate_hz != FALLBACK_RATE and r.status_code in (400, 401, 403, 422) and "format" in r.text.lower():
+                # the account's plan does not allow the full-band format: remember that and use 24 kHz (a refused call is not billed)
+                ElevenLabsTTS._rate_refused = True
+                rate_hz = FALLBACK_RATE
+                r = post()
+            if r.status_code in (400, 422) and "language" in r.text.lower() and "language_code" in body:
+                body.pop("language_code")  # this model or language does not take the hint: say it without it (a rejected call is not billed)
+                r = post()
+            r = _check(r)
         pcm = np.frombuffer(r.content, dtype="<i2").astype(np.float32) / 32768.0
-        x = soxr.resample(pcm, 24000, SR, quality="HQ")[:, None]
+        x = soxr.resample(pcm, rate_hz, SR, quality="HQ")[:, None]
         ff.write_wav(out_path, x)
         return TTSResult(wav_path=out_path, duration_ms=int(len(x) * 1000 / SR), applied_rate=body["voice_settings"]["speed"], sent_text=sent)
 
 
+# ElevenLabs library age words. Our speaker ages map onto them (the library has no "child": young is the nearest).
+LIBRARY_AGE = {"child": "young", "kid": "young", "teen": "young", "young": "young", "adult": "middle_aged", "middle_aged": "middle_aged",
+               "senior": "old", "old": "old", "elderly": "old"}
+AUTO_NAME = re.compile(r"^nd_[A-Za-z0-9]{4,12}$")  # the placeholder name older builds gave a library voice when adding it
+
+
+def is_placeholder_name(name: str) -> bool:
+    return bool(AUTO_NAME.match(name or ""))
+
+
+def _uniq(xs) -> list[str]:
+    out: list[str] = []
+    for x in xs:
+        x = str(x or "").strip().lower()
+        if x and x not in out:
+            out.append(x)
+    return out
+
+
 class ElevenLabsVoices(VoiceProvider):
     name = "elevenlabs_voices"
+    MAX_ACCOUNT_PAGES = 20  # 100 voices a page: far more than any account holds
 
     def health(self):
         return _health()
 
     def _info(self, v: dict, shared: bool = False) -> VoiceInfo:
         lab = v.get("labels") or {}
-        langs = [v["language"]] if v.get("language") else [x.get("language", "") for x in v.get("verified_languages", [])]
+        share = v.get("sharing") or {}
+        verified = [x.get("language", "") for x in v.get("verified_languages") or [] if isinstance(x, dict)]
+        primary = (v.get("language") or lab.get("language") or "").lower()
+        langs = _uniq([primary, *verified])  # one entry per language (the service lists a language once per model)
+        name = v.get("name", "")
+        if is_placeholder_name(name) and share.get("name"):  # a library voice added under a placeholder: show its real name
+            name = share["name"]
+        bits = [lab.get("descriptive", v.get("descriptive", "")), lab.get("use_case", v.get("use_case", "")), lab.get("description", ""),
+                v.get("description", "") or share.get("description", "")]
         return VoiceInfo(
-            provider="elevenlabs", provider_voice_id=v.get("voice_id", ""), name=v.get("name", ""),
-            languages=[x for x in langs if x], gender=lab.get("gender", v.get("gender", "")),
-            age=lab.get("age", v.get("age", "")), accent=lab.get("accent", v.get("accent", "")),
-            style=" ".join(str(x) for x in (lab.get("descriptive", v.get("descriptive", "")), lab.get("use_case", v.get("use_case", "")),
-                                            lab.get("description", ""), v.get("description", "")) if x)[:300],
-            preview_url=v.get("preview_url", ""), licence=("library voice: check licence" if shared else "account voice"),
-            caps=VoiceCaps(supports_tags=True, supports_rate=True), needs_add_to_account=shared)
+            provider="elevenlabs", provider_voice_id=v.get("voice_id", ""), name=name or v.get("voice_id", ""),
+            languages=langs, primary_language=primary, gender=(lab.get("gender") or v.get("gender") or "").lower(),
+            age=(lab.get("age") or v.get("age") or "").lower(), accent=lab.get("accent") or v.get("accent") or "",
+            style=" ".join(str(x) for x in bits if x)[:300],
+            preview_url=v.get("preview_url") or "", licence=("library voice: check licence" if shared else "account voice"),
+            caps=VoiceCaps(supports_tags=True, supports_rate=True), needs_add_to_account=shared,
+            use_case=str(lab.get("use_case") or v.get("use_case") or "").lower(), descriptive=str(lab.get("descriptive") or v.get("descriptive") or "").lower())
 
-    def list_voices(self, language="", filters=None) -> list[VoiceInfo]:
-        f = filters or {}
+    def _account(self, c: httpx.Client, q: str = "") -> list[VoiceInfo]:
+        """Every voice in the account, page by page."""
         out: list[VoiceInfo] = []
-        with _client(self.timeout_s) as c:
-            r = _check(c.get("/v2/voices", params={"search": f.get("q", ""), "page_size": 100}))
-            out += [self._info(v) for v in r.json().get("voices", [])]
-            if f.get("library"):
-                # most used in the past year first: a proven voice beats the newest upload. Age is scored here, not asked of the service.
-                params = {"page_size": 100, "sort": "usage_character_count_1y", "language": language or None, "gender": f.get("gender"),
-                          "age": f.get("age"), "accent": f.get("accent"), "use_cases": f.get("use_case"), "search": f.get("q")}
-                r = _check(c.get("/v1/shared-voices", params={k: v for k, v in params.items() if v}))
-                for v in r.json().get("voices", []):
-                    vi = self._info(v, shared=True)
-                    vi.provider_voice_id = f'{v.get("public_owner_id")}/{v.get("voice_id")}'
-                    out.append(vi)
+        token = None
+        for _ in range(self.MAX_ACCOUNT_PAGES):
+            params = {"page_size": 100, "search": q or None, "next_page_token": token}
+            body = _check(c.get("/v2/voices", params={k: v for k, v in params.items() if v})).json()
+            out += [self._info(v) for v in body.get("voices", [])]
+            token = body.get("next_page_token")
+            if not body.get("has_more") or not token:
+                break
         return out
 
-    def add_to_account(self, provider_voice_id: str) -> str:
+    def _library_page(self, c: httpx.Client, language: str, f: dict, page: int) -> tuple[list[VoiceInfo], bool]:
+        # most used in the past year first: a proven voice beats the newest upload
+        params = {"page_size": max(1, min(int(f.get("page_size") or 100), 100)), "page": page, "sort": f.get("sort") or "usage_character_count_1y",
+                  "language": language or None, "gender": f.get("gender"), "age": LIBRARY_AGE.get(str(f.get("age") or "").lower(), f.get("age")),
+                  "accent": f.get("accent"), "use_cases": f.get("use_case"), "descriptives": f.get("descriptive"), "search": f.get("q")}
+        body = _check(c.get("/v1/shared-voices", params={k: v for k, v in params.items() if v not in (None, "")})).json()
+        out: list[VoiceInfo] = []
+        for v in body.get("voices", []):
+            vi = self._info(v, shared=True)
+            vi.provider_voice_id = f'{v.get("public_owner_id")}/{v.get("voice_id")}'
+            if v.get("is_added_by_user"):
+                vi.account_voice_id = v.get("voice_id", "")
+            out.append(vi)
+        return out, bool(body.get("has_more"))
+
+    def list_voices(self, language="", filters=None) -> list[VoiceInfo]:
+        """The account's own voices; with filters["library"] the first page of the public library instead."""
+        f = filters or {}
+        with _client(self.timeout_s) as c:
+            if f.get("library"):
+                return self._library_page(c, language, f, 0)[0]
+            return self._account(c, f.get("q", ""))
+
+    def search_library(self, language="", filters=None, page=0) -> tuple[list[VoiceInfo], bool]:
+        with _client(self.timeout_s) as c:
+            return self._library_page(c, language, filters or {}, max(0, int(page)))
+
+    def add_to_account(self, provider_voice_id: str, name: str = "") -> str:
         if "/" not in provider_voice_id:
             return provider_voice_id
         owner, vid = provider_voice_id.split("/", 1)
         with _client(self.timeout_s) as c:
-            _check(c.post(f"/v1/voices/add/{owner}/{vid}", json={"new_name": f"nd_{vid[:8]}"}))
-        return vid
+            r = _check(c.post(f"/v1/voices/add/{owner}/{vid}", json={"new_name": (name or f"Library voice {vid[:8]}")[:100]}))
+        try:
+            return r.json().get("voice_id") or vid
+        except ValueError:
+            return vid
+
+    def preview_audio(self, preview_url: str, out_path: str) -> bool:
+        """The voice's public preview clip (free, no credits). The key goes only to ElevenLabs' own address."""
+        if not preview_url.startswith("https://"):
+            return False
+        host = httpx.URL(preview_url).host or ""
+        headers = {"xi-api-key": _key()} if host == "elevenlabs.io" or host.endswith(".elevenlabs.io") else {}
+        with httpx.Client(timeout=20, follow_redirects=True, headers=headers) as c:
+            r = _check(c.get(preview_url))
+        Path(out_path).write_bytes(r.content)
+        return bool(r.content)
+
+    def rename_voice(self, voice_id: str, new_name: str) -> None:
+        """Rename a voice in the account (free metadata edit, no generation)."""
+        with _client(self.timeout_s) as c:
+            _check(c.post(f"/v1/voices/{voice_id}/edit", data={"name": new_name[:100]}))
 
     def create_clone(self, name, sample_paths, language, consent_ref) -> str:
         if not consent_ref:

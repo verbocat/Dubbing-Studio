@@ -83,7 +83,7 @@ export default function QcTab() {
           </label>
         </div>
         <p className="m-0 mb-2 text-xs text-muted" aria-live="polite">
-          {est ? `Estimated cost for ${est.lines} lines: ${usd(est.roundtrip_usd + est.backtranslate_usd)}.` : 'Timing, loudness and text checks are free. The two options above use paid services, so the cost is shown first.'}
+          {est ? `Estimated cost for ${est.lines} lines: ${usd(est.roundtrip_usd + est.backtranslate_usd)}.` : 'Timing, loudness and text checks are free, and listening checks on the final mix run by themselves after every mix. The two options above use paid services, so the cost is shown first.'}
         </p>
         <div className="flex flex-wrap gap-2">
           <Button variant="primary" busy={busy} action="dub.run_qc" onClick={() => run(true)} disabled={ctl.s.selected.size === 0}>

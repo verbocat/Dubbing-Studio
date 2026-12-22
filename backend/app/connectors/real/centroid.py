@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 
 from app.connectors.base import CueIn, PermanentError, TransientError, TranslationConnector
+from app.core.text import glossary_pairs
 from app.services.languages import get_language
 
 BATCH = 400  # lines per request; Centroid's own limit is far higher
@@ -56,7 +57,7 @@ class CentroidTranslation(TranslationConnector):
         notes = ("These lines are spoken by a voice actor, not shown as subtitles. Write natural spoken language, no stiff words. "
                  "Keep names, brand names and numbers; write numbers as spoken words. Each line must be speakable in its time slot: "
                  "shorten by rephrasing, never by dropping the key meaning. No stage directions, speaker labels or quotes.")
-        terms = "; ".join(f"{g['src']} = {g['dst']}" for g in glossary if g.get("src") and g.get("dst"))
+        terms = "; ".join(f"{s} = {d}" for s, d in glossary_pairs(glossary))
         if terms:
             notes += f" Always use these terms: {terms}."
         return {"content_type": "voice-over dubbing script" if dub_text else "subtitles", "tone": "Natural spoken conversation",

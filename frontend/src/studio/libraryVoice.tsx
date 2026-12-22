@@ -14,7 +14,7 @@ export function LibraryVoiceButton({ onPick, current, segmentId }: { onPick: (v:
   return (
     <>
       <button type="button" className="kt-btn sm mt-1" onClick={() => setOpen(true)}>
-        <Library size={13} aria-hidden /> Browse all ElevenLabs voices
+        <Library size={13} aria-hidden /> Browse the whole voice library
       </button>
       {open && (
         <VoicePicker

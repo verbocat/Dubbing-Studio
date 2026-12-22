@@ -18,9 +18,27 @@ class Cue:
     segment_id: str | None = None
 
 
-def _wrap(text: str, width: int, max_lines: int) -> list[str]:
-    lines = textwrap.wrap(text, width=width, break_long_words=False, break_on_hyphens=False) or [text]
-    return lines
+_SOFT_BREAK = "。！？，、；：,.!?;: ฯ"  # places a line may break in text with no spaces
+
+
+def _wrap(text: str, width: int, max_lines: int, spaces: bool = True) -> list[str]:
+    if spaces:
+        return textwrap.wrap(text, width=width, break_long_words=False, break_on_hyphens=False) or [text]
+    return _chunks(text, width)
+
+
+def _chunks(text: str, width: int) -> list[str]:
+    """Chinese, Japanese, Thai...: no spaces between words, so break by character, after punctuation where possible."""
+    out, rest = [], text.strip()
+    while len(rest) > width:
+        cut = max((i + 1 for i, ch in enumerate(rest[:width]) if ch in _SOFT_BREAK), default=0)
+        if cut < width // 2:
+            cut = width
+        out.append(rest[:cut].strip())
+        rest = rest[cut:].strip()
+    if rest:
+        out.append(rest)
+    return out or [text]
 
 
 def build_cues(items: list[tuple[int, int, str, str | None]], lang: str, min_ms: int = 800, max_ms: int = 7000) -> list[Cue]:
@@ -35,17 +53,17 @@ def build_cues(items: list[tuple[int, int, str, str | None]], lang: str, min_ms:
         if len(text) <= cap:
             parts = [text]
         else:  # split on sentence/clause boundaries into <= cap chunks
-            chunks = re.split(r"(?<=[.!?।,;])\s+", text)
+            chunks = re.split(r"(?<=[.!?।,;؟،])\s+|(?<=[。！？，、；])", text)
             parts, cur = [], ""
             for ch in chunks:
                 if cur and len(cur) + 1 + len(ch) > cap:
                     parts.append(cur)
                     cur = ch
                 else:
-                    cur = (cur + " " + ch).strip()
+                    cur = (cur + (" " if L.spaces else "") + ch).strip()
             if cur:
                 parts.append(cur)
-            parts = [q for p in parts for q in (textwrap.wrap(p, cap, break_long_words=False) or [p])]
+            parts = [q for p in parts for q in (_wrap(p, cap, 1, L.spaces) or [p])]
         total = sum(len(p) for p in parts) or 1
         t = s
         for i, p in enumerate(parts):
@@ -53,7 +71,7 @@ def build_cues(items: list[tuple[int, int, str, str | None]], lang: str, min_ms:
             end = e if i == len(parts) - 1 else int(t + share)
             # reading speed: extend the end into silence is the caller's job; here only enforce a minimum
             end = max(end, min(t + min_ms, e if e - t >= min_ms else t + min_ms))
-            lines = _wrap(p, L.max_cpl, L.max_lines)
+            lines = _wrap(p, L.max_cpl, L.max_lines, L.spaces)
             cues.append(Cue(int(t), int(min(end, max(e, t + 1))), "\n".join(lines), sid))
             t = end
     # no overlaps between consecutive cues

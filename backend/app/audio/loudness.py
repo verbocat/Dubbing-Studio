@@ -39,8 +39,11 @@ def measure(path: str) -> dict:
     import subprocess
 
     p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=3600)
-    txt = p.stderr
-    # ffmpeg prints the summary at the end; keep last occurrences
+    return parse(p.stderr)
+
+
+def parse(txt: str) -> dict:
+    """Read the ebur128 summary ffmpeg prints at the end (last occurrences win)."""
     def last(pat):
         m = re.findall(pat, txt)
         return float(m[-1]) if m else float("-inf")

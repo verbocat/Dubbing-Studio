@@ -6,6 +6,9 @@ import { uploadFile, type UploadHandle } from '../lib/upload'
 import { useFetch } from '../lib/hooks'
 import type { Language, Mode, Project } from '../lib/types'
 import { Button, Field, MODE_LABEL, ProgressBar, Spinner } from '../components/ui'
+import LanguageSearch from '../components/LanguageSearch'
+import LanguagePicker from '../components/LanguagePicker'
+import LanguageFlag from '../components/LanguageFlag'
 import { bytes, cls } from '../lib/format'
 import { toast } from '../state/ui'
 import { useAuth } from '../state/auth'
@@ -74,10 +77,12 @@ export default function NewProject() {
     }
   }, [file])
 
-  const L = langs?.items ?? [
+  const L: Language[] = langs?.items ?? [
     { code: 'en', name: 'English' },
     { code: 'hi', name: 'Hindi' },
   ]
+  const langName = (c: string) => (c === 'auto' ? 'Detect automatically' : (L.find((l) => l.code === c)?.name ?? c))
+  const subChoices = L.filter((l) => l.code !== dub && l.code !== src && !subs.includes(l.code))
   const est = useMemo(() => {
     if (!duration) return null
     const min = duration / 60
@@ -166,34 +171,57 @@ export default function NewProject() {
               <input id="pname" className="kt-input" value={name} onChange={(e) => setName(e.target.value)} placeholder="Episode 12 trailer" autoFocus />
             </Field>
             <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Source language (spoken in the video)" htmlFor="src">
-                <select id="src" className="kt-select" value={src} onChange={(e) => setSrc(e.target.value)}>
-                  {L.map((l) => (
-                    <option key={l.code} value={l.code}>
-                      {l.name}
-                    </option>
-                  ))}
-                </select>
+              <Field label="Source language (spoken in the video)" htmlFor="src" hint={src === 'auto' ? 'Dubbing Studio listens and finds the language itself.' : undefined}>
+                <LanguagePicker
+                  id="src"
+                  label="Source language"
+                  withAuto
+                  languages={L}
+                  value={src}
+                  blocked={(l) => (l.transcribe === false ? 'Subtitles only' : null)}
+                  onChange={(c) => {
+                    setSrc(c)
+                    setSubs((s) => s.filter((x) => x !== c))
+                  }}
+                />
               </Field>
               <Field label="Dub language (what you will hear)" htmlFor="dub" hint={src === dub ? <span className="text-danger">Pick a different language from the source.</span> : undefined}>
-                <select id="dub" className="kt-select" value={dub} onChange={(e) => setDub(e.target.value)}>
-                  {L.map((l) => (
-                    <option key={l.code} value={l.code}>
-                      {l.name}
-                    </option>
-                  ))}
-                </select>
+                <LanguagePicker
+                  id="dub"
+                  label="Dub language"
+                  languages={L}
+                  value={dub}
+                  blocked={(l) => (l.voice === false ? 'Subtitles only' : null)}
+                  onChange={(c) => {
+                    setDub(c)
+                    setSubs((s) => s.filter((x) => x !== c))
+                  }}
+                />
               </Field>
             </div>
             <fieldset className="mb-3 border-0 p-0">
-              <legend className="kt-label">Extra subtitle languages (optional)</legend>
-              <div className="flex flex-wrap gap-3">
-                {L.filter((l) => l.code !== dub).map((l) => (
-                  <label key={l.code} className="flex items-center gap-1.5">
-                    <input type="checkbox" checked={subs.includes(l.code)} onChange={(e) => setSubs((s) => (e.target.checked ? [...s, l.code] : s.filter((x) => x !== l.code)))} />
-                    {l.name}
-                  </label>
+              <legend className="kt-label">Subtitles</legend>
+              <p className="mb-2 mt-0 text-xs text-muted">
+                Subtitles in the dub language ({langName(dub)}) and in the original language ({langName(src)}) are always made. Add any other languages
+                you need here. Inside the studio you can choose which one to show.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                {subs.map((c) => (
+                  <span key={c} className="flex items-center gap-1.5 rounded-r2 border border-s4 bg-s1 px-2 py-0.5 text-sm">
+                    <LanguageFlag code={c} />
+                    {langName(c)}
+                    <button type="button" className="text-muted hover:text-text" aria-label={`Remove ${langName(c)} subtitles`} onClick={() => setSubs((s) => s.filter((x) => x !== c))}>
+                      <Trash2 size={12} />
+                    </button>
+                  </span>
                 ))}
+                <LanguageSearch
+                  label="Add a subtitle language"
+                  placeholder="+ Add a subtitle language (type to search)"
+                  className="min-w-[16rem] flex-1"
+                  languages={subChoices}
+                  onPick={(code) => setSubs((s) => (s.includes(code) ? s : [...s, code]))}
+                />
               </div>
             </fieldset>
             <fieldset className="border-0 p-0">
@@ -292,8 +320,8 @@ export default function NewProject() {
               <dd className="m-0">{name}</dd>
               <dt className="text-muted">Languages</dt>
               <dd className="m-0">
-                {src} to {dub}
-                {subs.length ? `, subtitles: ${subs.join(', ')}` : ''}
+                {langName(src)} to {langName(dub)}
+                {`, subtitles: ${[langName(dub), src === 'auto' ? 'original language' : langName(src), ...subs.map(langName)].join(', ')}`}
               </dd>
               <dt className="text-muted">Review mode</dt>
               <dd className="m-0">{MODE_LABEL[mode]}</dd>
