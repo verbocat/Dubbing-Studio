@@ -1,0 +1,74 @@
+DUBBING STUDIO - REQUIREMENTS AND SETUP
+=======================================
+
+1. WHAT YOU NEED INSTALLED (system)
+-----------------------------------
+- OS: Windows 10/11 (developed here) or Linux (Ubuntu 22.04+). Staff only need a browser.
+- Python 3.11 (tested on 3.11.9). Not 3.10 or older: the pinned numpy/scipy need 3.11+.
+- Node.js 22 LTS (20.19+ minimum) with npm. Only needed to run/build the frontend.
+- ffmpeg AND ffprobe on PATH (system install, not pip). Check: ffmpeg -version
+- Browser: Chrome or Edge (the Export-to-folder feature uses the File System Access API).
+- Disk: ~3 GB for the app + Python packages (about 6 GB more with Demucs/PyTorch), plus
+  roughly 1-3 GB of working files per hour of video in backend/data/. Keep 20 GB+ free.
+- RAM: 8 GB minimum, 16 GB recommended (Demucs on long files uses several GB).
+- CPU: 4+ cores. Demucs on CPU is slow (several times real-time); an NVIDIA GPU is optional
+  but makes separation much faster.
+- Internet: needed for the paid services (ElevenLabs, Google/Gemini, Centroid).
+
+2. PYTHON PACKAGES (backend)
+----------------------------
+  cd backend
+  python -m venv .venv
+  Windows:  .\.venv\Scripts\activate        Linux:  source .venv/bin/activate
+  pip install -r requirements.txt           (the app itself)
+
+  Optional but needed for real vocal separation (connectors.yaml: separation: local_demucs).
+  Choose ONE PyTorch build first, then Demucs:
+    CPU only:   pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+    NVIDIA GPU: pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu121
+    then:       pip install -r requirements-demucs.txt
+  Test/lint tools only: pip install -r requirements-dev.txt
+
+  Frontend packages: cd frontend ; npm install   (package.json + package-lock.json are complete)
+
+3. SETTINGS (environment variable NAMES; copy .env.example to backend/.env and fill in)
+---------------------------------------------------------------------------------------
+  Core:      DATABASE_URL (blank = local SQLite; or postgresql+psycopg2://user:pass@host/db),
+             SECRET_KEY (required outside dev), ENVIRONMENT (dev|prod), CORS_ORIGINS,
+             COOKIE_SECURE (true behind HTTPS), EMBEDDED_WORKER (1 = worker inside the API),
+             DATA_DIR (where media is stored)
+  Paid APIs: ELEVENLABS_API_KEY, GEMINI_API_KEY,
+             GOOGLE_APPLICATION_CREDENTIALS, GOOGLE_CLOUD_PROJECT,
+             CENTROID_API_URL, CENTROID_API_KEY, CENTROID_TIMEOUT_SEC,
+             CENTROID_DUB_URL, CENTROID_DUB_KEY, CENTROID_DUB_TIMEOUT_SEC, DUB_ENGINE
+  Limits:    DAILY_BUDGET_USD, PROJECT_BUDGET_USD, KILL_SWITCH, MAX_UPLOAD_BYTES
+  Never commit real values. backend/.env is git-ignored. With the keys blank the app runs on
+  fake (zero-cost) connectors.
+
+4. FIRST RUN AND START COMMANDS
+-------------------------------
+  Create the first admin user (once):
+    cd backend
+    python scripts/create_user.py you@example.com "Your Name" admin "a-strong-password"
+
+  Backend (port 8000). Windows PowerShell:
+    cd backend
+    $env:EMBEDDED_WORKER="1"
+    .\.venv\Scripts\python -m uvicorn app.main:app --port 8000
+  Linux:
+    cd backend && EMBEDDED_WORKER=1 .venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+  Wait for "Application startup complete". There is no auto-reload: restart after code changes.
+
+  Frontend (port 5173):
+    cd frontend
+    npm install
+    npm run dev          then open http://127.0.0.1:5173 in Chrome
+  For production: npm run build  (serve frontend/dist behind a web server such as nginx).
+
+  Tests: cd backend ; python -m pytest tests     |     cd frontend ; npm test
+
+5. NOTES
+--------
+- Database tables are created/updated with Alembic migrations (backend/alembic).
+- Check the licence of Demucs/PyTorch with the company before shipping it on a server.
+- ffmpeg and Python version are the two most common causes of "it does not start".

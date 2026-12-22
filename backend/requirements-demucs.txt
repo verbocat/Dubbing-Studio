@@ -1,0 +1,16 @@
+# Optional: local vocal/background separation (Demucs). Needed when connectors.yaml uses separation: local_demucs.
+# Install AFTER requirements.txt. Pick ONE torch build first, then demucs:
+#
+#   CPU only (any server, slower):
+#     pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+#   NVIDIA GPU (CUDA 12.1, what the dev PC uses):
+#     pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu121
+#
+#   then:  pip install -r requirements-demucs.txt
+#
+# (Plain "pip install torch" on Linux pulls a large CUDA build by default; use the CPU line above on servers without a GPU.)
+demucs==4.1.0
+# Demucs 4.1.0 runtime helpers (normally pulled in by demucs itself, pinned to the tested versions)
+einops==0.8.2
+julius==0.2.8
+lameenc==1.9.0

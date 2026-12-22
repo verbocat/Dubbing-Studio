@@ -1,3 +1,4 @@
+# Loose (unpinned) list of direct dependencies. The pinned, tested versions are in requirements.txt.
 fastapi
 uvicorn[standard]
 sqlalchemy
@@ -7,6 +8,7 @@ httpx
 alembic
 argon2-cffi
 numpy
+scipy
 soundfile
 pyyaml
 python-multipart
@@ -17,3 +19,5 @@ soxr
 pyloudnorm
 google-auth
 cryptography
+psycopg2-binary
+starlette
